@@ -1,16 +1,62 @@
 {
-  "last_updated_ist": "2026-12-17T12:00:00+05:30",
+  "last_updated_ist": "2026-12-17T17:30:00+05:30",
   "total_capital_inr": 100000.0,
   "holdings": [
     {
+      "symbol": "ZYDUSLIFE",
+      "icici_code": "CADHEA",
+      "sector": "PHARMA",
+      "qty": 20,
+      "fill_price": 1249.5,
+      "ltp": 1333.5,
+      "entry_date": "2026-12-16",
+      "active_sell_gtt": {
+        "trigger_price": 1349.5,
+        "limit_price": 1346.8,
+        "status": "Active"
+      }
+    },
+    {
+      "symbol": "UNIONBANK",
+      "icici_code": "UNIBAN",
+      "sector": "FINANCIALS",
+      "qty": 112,
+      "fill_price": 202.85,
+      "ltp": 198.94,
+      "entry_date": "2026-12-16",
+      "active_sell_gtt": {
+        "trigger_price": 217.05,
+        "limit_price": 216.61,
+        "status": "Active"
+      }
+    },
+    {
+      "symbol": "M&M",
+      "icici_code": "MAHMAH",
+      "sector": "AUTO",
+      "qty": 7,
+      "fill_price": 3484.1,
+      "ltp": 3492.4,
+      "entry_date": "2026-12-16",
+      "active_sell_gtt": {
+        "trigger_price": 3710.6,
+        "limit_price": 3703.1,
+        "status": "Active"
+      }
+    },
+    {
       "symbol": "ADANIPORTS",
-      "company_name": "Adani Ports and SEZ Ltd.",
-      "quantity": 15,
-      "fill_price": 1848.80,
-      "entry_date": "2026-12-14",
-      "active_oco_target_trigger": 1959.80,
-      "active_oco_stop_trigger": 1779.50,
-      "highest_close_since_entry": 1862.50
+      "icici_code": "ADAPOR",
+      "sector": "INFRA",
+      "qty": 15,
+      "fill_price": 1848.8,
+      "ltp": 1832.2,
+      "entry_date": "2026-12-16",
+      "active_sell_gtt": {
+        "trigger_price": 1827.6,
+        "limit_price": 1824.9,
+        "status": "Active"
+      }
     }
   ],
   "open_buy_gtts": [],

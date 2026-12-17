@@ -4,6 +4,7 @@ opportunity_discovery.py - NIFTY 100 Swing Buy GTT Discovery Engine (v3.0.2)
   Relative Strength vs. NIFTY 50, 20-EMA/50-SMA trend & slope, Wilder RSI-14 pullback zone,
   volume accumulation, and ATR-normalized entry/stop structure.
 - Applies broad market regime throttle (NIFTY 50 vs 20-EMA/50-SMA, India VIX, NIFTY 100 breadth).
+- Uses relative ATR regime ceiling (India VIX + universe median ATR%, bounded) while preserving Net R:R >= 1.00.
 - Uses NaN-safe split-adjusted OHLC for indicators, raw close for GTT pricing, and NSE monthly-locked ticks.
 - Computes honest net R:R from snapped target_55_limit minus ICICI Direct plan charges (default: MSAVER) and gates >= MIN_NET_RR_RATIO.
 - Lazily checks .calendar on EVERY candidate reaching final selection (sector cap checked first, zero spill-over).
@@ -16,6 +17,7 @@ import datetime
 import json
 import math
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 from gtt_core import (
@@ -45,6 +47,8 @@ TOTAL_CAPITAL_INR = 100000.0
 MAX_SLOTS = 4
 MIN_ATR_PCT = 1.80
 MAX_ATR_PCT = 2.60
+RELATIVE_ATR_FLOOR_PCT = 2.10
+RELATIVE_ATR_CEILING_PCT = 3.20
 MAX_INITIAL_STOP_PCT = 4.00
 MIN_NET_RR_RATIO = 1.00
 MIN_RSI14 = 45.0
@@ -95,6 +99,47 @@ def _extract_universe_items(cache_data: dict[str, Any]) -> list[dict[str, Any]]:
             sym = entry.strip().upper()
             items.append({"symbol": sym, "company_name": sym})
     return items
+
+
+def compute_relative_atr_max(
+    items: list[dict[str, Any]],
+    india_vix: float | None = None,
+    base_max_pct: float = MAX_ATR_PCT,
+    floor_pct: float = RELATIVE_ATR_FLOOR_PCT,
+    ceiling_pct: float = RELATIVE_ATR_CEILING_PCT,
+) -> tuple[float, dict[str, Any]]:
+    """Computes a bounded market-relative ATR% ceiling from universe median ATR% and India VIX."""
+    valid_atrs: list[float] = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        v = _num_or_default(it.get("atr_pct"), 0.0)
+        if v > 0:
+            valid_atrs.append(v)
+
+    med_atr = float(median(valid_atrs)) if valid_atrs else 2.00
+    atr_ratio = med_atr / 2.00
+    vix_clean = float(india_vix) if (india_vix is not None and math.isfinite(float(india_vix)) and float(india_vix) > 0) else None
+    vix_ratio = (vix_clean / 14.0) if vix_clean is not None else 1.0
+
+    regime_factor = 0.65 * atr_ratio + 0.35 * vix_ratio
+    raw_cap = base_max_pct * regime_factor
+    effective_max_pct = max(floor_pct, min(ceiling_pct, round(raw_cap, 2)))
+
+    meta: dict[str, Any] = {
+        "mode": "relative_vix_and_median_atr",
+        "base_max_atr_pct": base_max_pct,
+        "floor_atr_pct": floor_pct,
+        "ceiling_atr_pct": ceiling_pct,
+        "universe_median_atr_pct": round(med_atr, 2),
+        "india_vix": round(vix_clean, 2) if vix_clean is not None else None,
+        "atr_ratio": round(atr_ratio, 4),
+        "vix_ratio": round(vix_ratio, 4),
+        "regime_factor": round(regime_factor, 4),
+        "raw_max_atr_pct": round(raw_cap, 2),
+        "effective_max_atr_pct": effective_max_pct,
+    }
+    return effective_max_pct, meta
 
 
 def _compute_slot_size(
@@ -490,53 +535,56 @@ def evaluate_candidate(
     brokerage_plan: str = DEFAULT_BROKERAGE_PLAN,
     recompute_from_bars: bool = True,
     min_net_rr: float = MIN_NET_RR_RATIO,
-) -> tuple[dict[str, Any] | None, str | None]:
+    max_atr_pct: float = MAX_ATR_PCT,
+) -> tuple[dict[str, Any] | None, str | None, list[str]]:
+    reasons: list[str] = []
     symbol = str(item.get("symbol") or "").strip().upper()
     company_name = str(item.get("company_name") or item.get("companyName") or symbol).strip()
     if not symbol:
-        return None, "missing_symbol"
+        return None, "missing_symbol", ["missing_symbol"]
     if held_symbols and symbol in held_symbols:
-        return None, "already_held_in_portfolio"
+        return None, "already_held_in_portfolio", ["already_held_in_portfolio"]
 
     raw_close = item.get("close") if item.get("close") is not None else item.get("ref_close")
     close_px = _num_or_default(raw_close, 0.0)
     if close_px <= 0:
-        return None, "invalid_close"
+        return None, "invalid_close", ["invalid_close"]
 
     turnover_cr = item.get("avg_traded_value_cr")
     if turnover_cr is not None and _num_or_default(turnover_cr, 0.0) < MIN_TURNOVER_CR:
-        return None, f"low_liquidity({float(turnover_cr):.1f}Cr)"
+        reasons.append(f"low_liquidity({float(turnover_cr):.1f}Cr)")
 
     atr_pct = _num_or_default(item.get("atr_pct"), 0.0)
+    eff_max_atr = _num_or_default(max_atr_pct, MAX_ATR_PCT)
     if atr_pct < MIN_ATR_PCT:
-        return None, f"slow_atr({atr_pct:.2f}%)"
-    if atr_pct > MAX_ATR_PCT:
-        return None, f"high_atr_whipsaw({atr_pct:.2f}%)"
+        reasons.append(f"slow_atr({atr_pct:.2f}%)")
+    elif atr_pct > eff_max_atr:
+        reasons.append(f"high_atr_whipsaw({atr_pct:.2f}%>{eff_max_atr:.2f}%)")
 
     sma50 = _num_or_default(item.get("sma50"), 0.0)
     if sma50 > 0 and close_px < sma50:
-        return None, "below_50dma"
+        reasons.append("below_50dma")
 
     ema20 = _num_or_default(item.get("ema20"), 0.0) or None
     if ema20 is not None and sma50 > 0 and ema20 < sma50 * 0.995:
-        return None, "ema20_below_50dma"
+        reasons.append("ema20_below_50dma")
 
     sma50_slope = _num_or_default(item.get("sma50_slope_10d_pct"), 0.0)
     if item.get("sma50_slope_10d_pct") is not None and sma50_slope < -0.25:
-        return None, f"falling_50dma({sma50_slope:.2f}%)"
+        reasons.append(f"falling_50dma({sma50_slope:.2f}%)")
 
     rsi14 = _num_or_default(item.get("rsi14"), 55.0)
     if item.get("rsi14") is not None:
         if rsi14 < MIN_RSI14:
-            return None, f"weak_rsi({rsi14:.1f})"
-        if rsi14 > MAX_RSI14:
-            return None, f"overbought_rsi({rsi14:.1f})"
+            reasons.append(f"weak_rsi({rsi14:.1f})")
+        elif rsi14 > MAX_RSI14:
+            reasons.append(f"overbought_rsi({rsi14:.1f})")
 
     days_to_event = item.get("days_to_event")
     if days_to_event is not None:
         d_val = _num_or_default(days_to_event, -1.0)
         if 0 <= d_val <= EVENT_LOCKOUT_DAYS:
-            return None, f"event_lockout({int(d_val)}d)"
+            reasons.append(f"event_lockout({int(d_val)}d)")
 
     tick, tick_source = monthly_nse_tick_size(item.get("prev_month_close"), fallback_price=close_px)
 
@@ -550,7 +598,8 @@ def evaluate_candidate(
 
     trig, lim, note = snap_buy_gtt(raw_buy_trig, ltp=close_px, tick=tick)
     if trig is None or lim is None:
-        return None, "invalid_buy_gtt"
+        reasons.append("invalid_buy_gtt")
+        return None, reasons[0], reasons
 
     atr_stop = lim - 1.50 * atr_abs
     swing_low = _num_or_default(item.get("swing_low_10d"), 0.0)
@@ -563,15 +612,17 @@ def evaluate_candidate(
     raw_stop_trig = _num_or_default(explicit_stop, structural_stop) if explicit_stop is not None else structural_stop
     snapped_stop_trig = snap_to_tick(raw_stop_trig, tick, "down")
     if snapped_stop_trig is None or snapped_stop_trig <= 0 or snapped_stop_trig >= lim:
-        return None, "invalid_stop_trigger"
+        reasons.append("invalid_stop_trigger")
+        return None, reasons[0], reasons
 
     stop_pct = round(max(0.0, (lim - snapped_stop_trig) / lim * 100.0), 2)
     if stop_pct >= MAX_INITIAL_STOP_PCT:
-        return None, f"stop_risk_too_high({stop_pct:.2f}%)"
+        reasons.append(f"stop_risk_too_high({stop_pct:.2f}%)")
 
     qty, slot_val, size_err = _compute_slot_size(lim, total_capital_inr=total_capital_inr, max_slots=max_slots)
     if size_err is not None or qty < 1:
-        return None, size_err or "price_exceeds_slot_budget"
+        reasons.append(size_err or "price_exceeds_slot_budget")
+        return None, reasons[0], reasons
 
     t55_trig, t55_lim, _ = snap_sell_gtt(lim * 1.055, ltp=close_px, side="TARGET_SELL", tick=tick)
     rs_20 = _num_or_default(item.get("rs_20d_pct"), 0.0)
@@ -605,12 +656,16 @@ def evaluate_candidate(
     net_risk_pct = stop_pct + total_cost_pct
     net_rr = round(net_reward_pct / net_risk_pct, 2)
     if min_net_rr > 0 and net_rr < min_net_rr:
-        return None, f"low_net_rr({net_rr:.2f}<{min_net_rr:.2f})"
+        reasons.append(f"low_net_rr({net_rr:.2f}<{min_net_rr:.2f})")
+
+    if reasons:
+        return None, reasons[0], reasons
+
     sector = normalize_sector(symbol, item.get("sector"))
 
     remarks = (
         f"Score {quant_score:.1f} | RS20 {rs_20:+.1f}% | RSI {rsi14:.1f} | "
-        f"ATR {atr_pct:.2f}% | Stop {stop_pct:.2f}% ({snapped_stop_trig:.2f}) | "
+        f"ATR {atr_pct:.2f}% (cap {eff_max_atr:.2f}%) | Stop {stop_pct:.2f}% ({snapped_stop_trig:.2f}) | "
         f"Net R:R {net_rr:.2f} ({brokerage_plan}:{total_cost_pct:.2f}%)"
     )
     if note:
@@ -624,6 +679,7 @@ def evaluate_candidate(
         "tick_size": tick,
         "tick_source": tick_source,
         "atr_pct": round(atr_pct, 2),
+        "effective_max_atr_pct": eff_max_atr,
         "rsi14": round(rsi14, 1),
         "rs_20d_pct": round(rs_20, 2),
         "rs_60d_pct": round(rs_60, 2),
@@ -640,7 +696,7 @@ def evaluate_candidate(
         "target_55_trigger": t55_trig,
         "target_55_limit": t55_lim,
         "remarks": remarks,
-    }, None
+    }, None, []
 
 
 def _extract_portfolio_context(state_data: dict[str, Any]) -> tuple[set[str], dict[str, int], float | None]:
@@ -680,13 +736,16 @@ def discover_opportunities(
     brokerage_plan: str = DEFAULT_BROKERAGE_PLAN,
     recompute_from_bars: bool = True,
     min_net_rr: float = MIN_NET_RR_RATIO,
-) -> tuple[list[dict[str, Any]], list[dict[str, str]], list[dict[str, Any]], int]:
+    india_vix: float | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], int, dict[str, Any]]:
     raw_items = _extract_universe_items(cache_data)
+    eff_max_atr, rel_atr_meta = compute_relative_atr_max(raw_items, india_vix=india_vix)
+
     candidates: list[dict[str, Any]] = []
-    rejected: list[dict[str, str]] = []
+    rejected: list[dict[str, Any]] = []
 
     for item in raw_items:
-        rec, reason = evaluate_candidate(
+        rec, primary_reason, all_reasons = evaluate_candidate(
             item,
             total_capital_inr=total_capital_inr,
             max_slots=max_slots,
@@ -694,11 +753,16 @@ def discover_opportunities(
             brokerage_plan=brokerage_plan,
             recompute_from_bars=recompute_from_bars,
             min_net_rr=min_net_rr,
+            max_atr_pct=eff_max_atr,
         )
         if rec is not None:
             candidates.append(rec)
-        elif reason:
-            rejected.append({"symbol": str(item.get("symbol") or "").upper(), "reason": reason})
+        elif primary_reason:
+            rejected.append({
+                "symbol": str(item.get("symbol") or "").upper(),
+                "reason": primary_reason,
+                "all_reasons": all_reasons or [primary_reason],
+            })
 
     candidates.sort(key=lambda x: (-x["quant_score"], -x["rs_20d_pct"], x["initial_stop_pct"], x["symbol"]))
 
@@ -723,15 +787,18 @@ def discover_opportunities(
             break
         sec = rec["sector"]
         if new_sector_counts.get(sec, 0) >= MAX_NEW_PER_SECTOR:
-            rejected.append({"symbol": rec["symbol"], "reason": f"sector_cap_new({sec})"})
+            r_str = f"sector_cap_new({sec})"
+            rejected.append({"symbol": rec["symbol"], "reason": r_str, "all_reasons": [r_str]})
             continue
         if base_sec.get(sec, 0) + new_sector_counts.get(sec, 0) >= MAX_COMBINED_PER_SECTOR:
-            rejected.append({"symbol": rec["symbol"], "reason": f"sector_cap_combined({sec})"})
+            r_str = f"sector_cap_combined({sec})"
+            rejected.append({"symbol": rec["symbol"], "reason": r_str, "all_reasons": [r_str]})
             continue
 
         if yf_mod is not None and lazy_calendar_ref_date is not None:
             if calendar_checked >= MAX_CALENDAR_CHECKS:
-                rejected.append({"symbol": rec["symbol"], "reason": "calendar_check_budget_reached"})
+                r_str = "calendar_check_budget_reached"
+                rejected.append({"symbol": rec["symbol"], "reason": r_str, "all_reasons": [r_str]})
                 continue
             calendar_checked += 1
             try:
@@ -739,7 +806,8 @@ def discover_opportunities(
             except Exception:
                 d_ev = None
             if d_ev is not None and 0 <= d_ev <= EVENT_LOCKOUT_DAYS:
-                rejected.append({"symbol": rec["symbol"], "reason": f"event_lockout({d_ev}d)"})
+                r_str = f"event_lockout({d_ev}d)"
+                rejected.append({"symbol": rec["symbol"], "reason": r_str, "all_reasons": [r_str]})
                 continue
             if d_ev is not None:
                 rec["days_to_event"] = d_ev
@@ -750,7 +818,7 @@ def discover_opportunities(
         selected.append(rec)
         new_sector_counts[sec] = new_sector_counts.get(sec, 0) + 1
 
-    return selected, rejected, unselected_survivors, calendar_checked
+    return selected, rejected, unselected_survivors, calendar_checked, rel_atr_meta
 
 
 def main() -> None:
@@ -799,7 +867,9 @@ def main() -> None:
     enriched_cache = dict(cache_data)
     enriched_cache["constituents"] = raw_items
 
-    selected, rejected, unselected_survivors, cal_checked = discover_opportunities(
+    vix_for_rel_atr = regime.get("india_vix") if regime.get("india_vix") is not None else cache_data.get("india_vix")
+
+    selected, rejected, unselected_survivors, cal_checked, rel_atr_meta = discover_opportunities(
         enriched_cache,
         total_capital_inr=args.capital,
         max_slots=args.max_slots,
@@ -811,6 +881,7 @@ def main() -> None:
         brokerage_plan=args.brokerage_plan,
         recompute_from_bars=True,
         min_net_rr=args.min_net_rr,
+        india_vix=vix_for_rel_atr,
     )
 
     stamp = cur.strftime("%Y%m%d_%H%M")
@@ -847,6 +918,7 @@ def main() -> None:
             "sector": r["sector"],
             "quant_score": r["quant_score"],
             "atr_pct": r["atr_pct"],
+            "effective_max_atr_pct": r["effective_max_atr_pct"],
             "initial_stop_pct": r["initial_stop_pct"],
             "net_rr_ratio": r["net_rr_ratio"],
         }
@@ -863,6 +935,7 @@ def main() -> None:
         "total_capital_inr": args.capital,
         "base_max_slots": args.max_slots,
         "effective_max_slots": eff_slots,
+        "relative_atr_config": rel_atr_meta,
         "market_regime": regime,
         "portfolio_available_cash_inr": avail_cash,
         "sit_out": len(selected) == 0,
@@ -877,6 +950,7 @@ def main() -> None:
         "generated_at_ist": cur.isoformat(),
         "brokerage_plan": args.brokerage_plan,
         "min_net_rr_ratio": args.min_net_rr,
+        "relative_atr_config": rel_atr_meta,
         "market_regime": regime,
         "feed_freshness": feed_freshness,
         "universe_count": len(_extract_universe_items(cache_data)),
@@ -892,6 +966,7 @@ def main() -> None:
     trace_path = write_json_crlf(Path(args.trace_dir) / f"opportunity_trace_{stamp}.json", trace_payload)
     print(
         f"OK: Plan={args.brokerage_plan} | Regime={regime['label']} (slots={eff_slots}) | "
+        f"MaxATR={rel_atr_meta['effective_max_atr_pct']:.2f}% | "
         f"{len(selected)} buy GTT candidates (sit_out={len(selected) == 0}) -> {out_path}"
     )
     print(f"TRACE: {trace_path}")
