@@ -1,0 +1,18 @@
+{
+  "last_updated_ist": "2026-12-17T12:00:00+05:30",
+  "total_capital_inr": 100000.0,
+  "holdings": [
+    {
+      "symbol": "ADANIPORTS",
+      "company_name": "Adani Ports and SEZ Ltd.",
+      "quantity": 15,
+      "fill_price": 1848.80,
+      "entry_date": "2026-12-14",
+      "active_oco_target_trigger": 1959.80,
+      "active_oco_stop_trigger": 1779.50,
+      "highest_close_since_entry": 1862.50
+    }
+  ],
+  "open_buy_gtts": [],
+  "open_sell_gtts": []
+}
