@@ -1,10 +1,15 @@
 """
-rotation_suggestion.py - Full-portfolio audit and GTT guardrail engine.
-- Reads state/portfolio_state.json and evaluates every holding in state["holdings"].
-- Prioritizes holding-level active_sell_gtt when present and indexes open_sell_gtts.
-- Validates Sell/Stop/Buy GTT triggers against ICICI Direct LTP-side and 0.25% rules.
-- Writes strict CRLF JSON output and state_audit trace.
+rotation_suggestion.py - Dual-Leg OCO Portfolio Audit & Stepped Ratchet Engine (v3.0.2)
+- Audits state/portfolio_state.json for capital exposure, sector concentration, and state age.
+- Tracks BOTH Target and Stop OCO legs; uses fill-anchored classification so gap-down stops stay STOP_SELL.
+- Canonicalizes symbol/icici_code aliases when deduplicating open Sell GTT counts.
+- Uses NaN-safe split-adjusted OHLC for ATR-14, 50-SMA, and 5-day low in yfinance enrichment.
+- Computes true net breakeven & net P&L using ICICI Direct plan-aware charges (default: MSAVER @ 0.29%/side).
+- Flags initial-floor breach (-3.5% to -4.0%), razor-close stops, tight stop-limit buffers, and missing entry_date.
+- Writes strict CRLF JSON output and trace files.
 """
+from __future__ import annotations
+
 import argparse
 import datetime
 import json
@@ -13,19 +18,29 @@ from typing import Any
 
 from gtt_core import (
     BASE_DIR,
+    BROKERAGE_PLAN_RATES_PCT,
+    DEFAULT_BROKERAGE_PLAN,
+    EST_DP_DEBIT_INR,
     IST,
+    calc_delivery_roundtrip_pct,
+    compute_prev_month_close,
     enforce_ltp_trigger_rule,
     is_post_settlement,
+    monthly_nse_tick_size,
+    normalize_sector,
     now_ist,
-    nse_tick_size,
     snap_sell_gtt,
     snap_to_tick,
+    split_adjust_ohlc,
+    trading_days_between,
     write_json_crlf,
 )
 
 DEFAULT_STATE_PATH = BASE_DIR / "state" / "portfolio_state.json"
 DEFAULT_OUT_DIR = BASE_DIR / "outputs"
 DEFAULT_TRACE_DIR = BASE_DIR / "traces"
+TIME_STOP_TRADING_DAYS = 15
+MAX_STOP_PCT = 4.0
 
 
 def load_json(path: Path) -> dict[str, Any]:
@@ -42,63 +57,118 @@ def _is_active_status(raw_status: Any) -> bool:
     )
 
 
-def index_open_sell_gtts(state: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    indexed: dict[str, dict[str, Any]] = {}
-    for h in state.get("holdings") or []:
-        if not isinstance(h, dict):
-            continue
-        active = h.get("active_sell_gtt")
-        if isinstance(active, dict) and _is_active_status(active.get("status")):
-            for key in (
-                h.get("symbol"),
-                h.get("icici_code"),
-                active.get("symbol"),
-                active.get("icici_code"),
-            ):
-                if key:
-                    indexed.setdefault(str(key).strip().upper(), active)
+def _classify_sell_side(gtt: dict[str, Any], trig: float, ltp: float, fill: float = 0.0) -> str:
+    """Uses explicit side first, then fill-price anchor (prevents gap-down stops turning into TARGET_SELL)."""
+    explicit = str(gtt.get("side") or gtt.get("order_side") or gtt.get("leg_type") or "").strip().upper()
+    if explicit in ("TARGET_SELL", "STOP_SELL"):
+        return explicit
+    if fill > 0:
+        if trig < fill:
+            return "STOP_SELL"
+        if trig >= fill * 1.005:
+            return "TARGET_SELL"
+    return "TARGET_SELL" if trig >= ltp else "STOP_SELL"
+
+
+def _collect_holding_sell_legs(
+    holding: dict[str, Any],
+    state: dict[str, Any],
+    ltp: float,
+    fill: float,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Extracts both TARGET_SELL and STOP_SELL legs from active_oco_gtt, active_sell_gtt, and open_sell_gtts."""
+    sym = str(holding.get("symbol") or "").strip().upper()
+    icici = str(holding.get("icici_code") or sym).strip().upper()
+    candidates: list[dict[str, Any]] = []
+
+    oco = holding.get("active_oco_gtt")
+    if isinstance(oco, dict) and _is_active_status(oco.get("status")):
+        for leg_key, forced_side in (("target_leg", "TARGET_SELL"), ("stop_leg", "STOP_SELL")):
+            leg = oco.get(leg_key)
+            if isinstance(leg, dict) and float(leg.get("trigger_price") or 0.0) > 0:
+                leg_copy = dict(leg)
+                leg_copy.setdefault("side", forced_side)
+                candidates.append(leg_copy)
+
+    single = holding.get("active_sell_gtt")
+    if isinstance(single, dict) and _is_active_status(single.get("status")):
+        candidates.append(single)
+
     for gtt in state.get("open_sell_gtts") or []:
         if not isinstance(gtt, dict) or not _is_active_status(gtt.get("status")):
             continue
-        for key in (gtt.get("symbol"), gtt.get("icici_code")):
-            if key:
-                indexed.setdefault(str(key).strip().upper(), gtt)
-    return indexed
+        g_sym = str(gtt.get("symbol") or "").strip().upper()
+        g_code = str(gtt.get("icici_code") or "").strip().upper()
+        if (sym and g_sym == sym) or (icici and g_code == icici) or (sym and g_code == sym):
+            candidates.append(gtt)
+
+    target_leg: dict[str, Any] | None = None
+    stop_leg: dict[str, Any] | None = None
+    for leg in candidates:
+        trig = float(leg.get("trigger_price") or 0.0)
+        if trig <= 0:
+            continue
+        side = _classify_sell_side(leg, trig, ltp, fill=fill)
+        if side == "TARGET_SELL" and target_leg is None:
+            target_leg = leg
+        elif side == "STOP_SELL" and stop_leg is None:
+            stop_leg = leg
+    return target_leg, stop_leg
 
 
 def count_unique_open_sell_gtts(state: dict[str, Any]) -> int:
-    seen_ids: set[int] = set()
-    seen_keys: set[tuple[str, str, float, float, int]] = set()
-    unique_count = 0
+    """Deduplicates open Sell GTTs across holdings & open_sell_gtts by canonicalizing symbol/icici_code aliases."""
+    alias_to_canon: dict[str, str] = {}
+    for h in state.get("holdings") or []:
+        if not isinstance(h, dict):
+            continue
+        sym = str(h.get("symbol") or "").strip().upper()
+        code = str(h.get("icici_code") or "").strip().upper()
+        canon = sym or code
+        if canon:
+            if sym:
+                alias_to_canon[sym] = canon
+            if code:
+                alias_to_canon[code] = canon
+
+    seen_keys: set[tuple[str, float, float, int]] = set()
 
     def _register(gtt: Any, fallback_sym: str = "", fallback_code: str = "") -> None:
-        nonlocal unique_count
         if not isinstance(gtt, dict) or not _is_active_status(gtt.get("status")):
             return
-        obj_id = id(gtt)
-        if obj_id in seen_ids:
-            return
-        seen_ids.add(obj_id)
-        sym = str(gtt.get("symbol") or fallback_sym).strip().upper()
-        code = str(gtt.get("icici_code") or fallback_code).strip().upper()
         trig = float(gtt.get("trigger_price") or 0.0)
+        if trig <= 0:
+            return
+        raw_sym = str(gtt.get("symbol") or fallback_sym).strip().upper()
+        raw_code = str(gtt.get("icici_code") or fallback_code).strip().upper()
+        canon = alias_to_canon.get(raw_sym) or alias_to_canon.get(raw_code) or raw_sym or raw_code
         lim = float(gtt.get("limit_price") or 0.0)
         qty = int(gtt.get("qty") or 0)
-        dedup_key = (sym or code, code or sym, trig, lim, qty)
-        if dedup_key not in seen_keys:
-            seen_keys.add(dedup_key)
-            unique_count += 1
+        seen_keys.add((canon, round(trig, 2), round(lim, 2), qty))
 
     for h in state.get("holdings") or []:
         if not isinstance(h, dict):
             continue
         sym = str(h.get("symbol") or "").strip().upper()
         code = str(h.get("icici_code") or "").strip().upper()
-        _register(h.get("active_sell_gtt"), fallback_sym=sym, fallback_code=code)
+        h_qty = int(h.get("qty") or 0)
+        single = h.get("active_sell_gtt")
+        if isinstance(single, dict):
+            s_copy = dict(single)
+            s_copy.setdefault("qty", h_qty)
+            _register(s_copy, fallback_sym=sym, fallback_code=code)
+        oco = h.get("active_oco_gtt")
+        if isinstance(oco, dict) and _is_active_status(oco.get("status")):
+            for leg_key in ("target_leg", "stop_leg"):
+                leg = oco.get(leg_key)
+                if isinstance(leg, dict):
+                    l_copy = dict(leg)
+                    l_copy.setdefault("qty", h_qty)
+                    _register(l_copy, fallback_sym=sym, fallback_code=code)
     for gtt in state.get("open_sell_gtts") or []:
         _register(gtt)
 
-    return unique_count
+    return len(seen_keys)
 
 
 def compute_state_age_hours(state: dict[str, Any], cur: datetime.datetime) -> float | None:
@@ -118,48 +188,204 @@ def _holding_cost_basis(h: dict[str, Any]) -> float:
     explicit = h.get("cost_basis_inr")
     if explicit is not None:
         return float(explicit)
-    qty = float(h.get("qty") or 0.0)
-    fill = float(h.get("fill_price") or 0.0)
-    return qty * fill
+    return float(h.get("qty") or 0.0) * float(h.get("fill_price") or 0.0)
 
 
-def _classify_sell_side(gtt: dict[str, Any], trig: float, ltp: float) -> str:
-    explicit = str(gtt.get("side") or gtt.get("order_side") or gtt.get("leg_type") or "").strip().upper()
-    if explicit in ("TARGET_SELL", "STOP_SELL"):
-        return explicit
-    return "TARGET_SELL" if trig >= ltp else "STOP_SELL"
-
-
-def _adjusted_limit_for_trigger(
-    orig_trig: float,
-    orig_lim: float,
-    adj_trig: float,
-    side: str,
-) -> float | None:
+def _preserve_spread_limit(orig_trig: float, orig_lim: float, adj_trig: float, tick: float, side: str) -> float | None:
+    """Preserves original trigger-limit spread when adjusting a trigger, instead of hardcoding ratio."""
     if orig_lim <= 0:
         return None
-    tick = nse_tick_size(adj_trig)
-    if side == "TARGET_SELL":
-        ratio = (orig_lim / orig_trig) if orig_trig > 0 else 0.998
-        cand = snap_to_tick(min(adj_trig - tick, adj_trig * ratio), tick, "down")
-        return cand if cand is not None and cand > 0 else round(adj_trig - tick, 2)
-    if orig_trig > 0:
+    if orig_trig > 0 and orig_trig > orig_lim:
         spread = max(tick, orig_trig - orig_lim)
         cand = snap_to_tick(adj_trig - spread, tick, "down")
     else:
-        cand = snap_to_tick(adj_trig * 0.9925, tick, "down")
-    return cand if cand is not None and cand > 0 else round(adj_trig - tick, 2)
+        buf_pct = 0.0020 if side == "TARGET_SELL" else 0.0035
+        cand = snap_to_tick(adj_trig - max(tick, adj_trig * buf_pct), tick, "down")
+    if cand is None or cand >= adj_trig:
+        cand = snap_to_tick(adj_trig - tick, tick, "down")
+    return cand
 
 
-def audit_full_portfolio(
+def enrich_holdings_with_yfinance(
+    holdings: list[dict[str, Any]],
+    drop_today_bar: bool = False,
+    today_date: datetime.date | None = None,
+) -> tuple[dict[str, dict[str, Any]], str]:
+    """Optional EOD quote/ATR/50-SMA/5d-low/monthly-tick fetch using NaN-safe split-adjusted indicators."""
+    syms = [str(h.get("symbol") or "").strip().upper() for h in holdings if isinstance(h, dict) and h.get("symbol")]
+    if not syms:
+        return {}, "no_holdings"
+    try:
+        import pandas as pd
+        import yfinance as yf
+    except Exception as exc:
+        return {}, f"yfinance_unavailable({exc})"
+
+    tickers = [f"{s}.NS" for s in syms]
+    try:
+        raw = yf.download(
+            tickers=tickers,
+            period="4mo",
+            interval="1d",
+            group_by="ticker",
+            auto_adjust=False,
+            progress=False,
+            threads=True,
+        )
+    except Exception as exc:
+        return {}, f"yfinance_error({exc})"
+
+    if raw is None or getattr(raw, "empty", True):
+        return {}, "yfinance_empty"
+
+    is_multi = isinstance(raw.columns, pd.MultiIndex)
+    top_level = set(raw.columns.get_level_values(0)) if is_multi else set()
+    ref_dt = today_date or now_ist().date()
+    out: dict[str, dict[str, Any]] = {}
+
+    for sym in syms:
+        tkr = f"{sym}.NS"
+        try:
+            df_raw = raw[tkr] if is_multi and tkr in top_level else (raw if not is_multi else None)
+            if df_raw is None or getattr(df_raw, "empty", True):
+                continue
+            df_raw = df_raw.dropna(subset=["Close", "High", "Low"]).copy()
+            if drop_today_bar and today_date is not None:
+                bar_dates = pd.Index([ts.date() for ts in df_raw.index])
+                df_raw = df_raw.loc[bar_dates < today_date]
+            if len(df_raw) < 15:
+                continue
+
+            raw_c = df_raw["Close"].astype(float)
+            close_px = float(raw_c.iloc[-1])
+
+            df_adj = split_adjust_ohlc(df_raw)
+            adj_c = df_adj["Close"].astype(float)
+            adj_close_px = float(adj_c.iloc[-1])
+            scale_to_raw = (close_px / adj_close_px) if adj_close_px > 0 else 1.0
+
+            prev_c = adj_c.shift(1)
+            tr = pd.concat(
+                [df_adj["High"] - df_adj["Low"], (df_adj["High"] - prev_c).abs(), (df_adj["Low"] - prev_c).abs()],
+                axis=1,
+            ).max(axis=1)
+            atr14_adj = float(tr.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean().iloc[-1])
+            sma50_adj = float(adj_c.rolling(min(50, len(adj_c))).mean().iloc[-1])
+            low_5d_adj = float(df_adj["Low"].astype(float).tail(5).min())
+
+            out[sym] = {
+                "eod_close": round(close_px, 2),
+                "atr14": round(atr14_adj * scale_to_raw, 2),
+                "sma50": round(sma50_adj * scale_to_raw, 2),
+                "low_5d": round(low_5d_adj * scale_to_raw, 2),
+                "prev_month_close": compute_prev_month_close(raw_c, ref_dt),
+                "eod_bar_date": df_raw.index[-1].date().isoformat(),
+            }
+        except Exception:
+            continue
+
+    return out, f"yfinance_ok({len(out)}/{len(syms)})"
+
+
+def _compute_stepped_oco_plan(
+    fill: float,
+    ltp: float,
+    qty: int,
+    tick: float,
+    high_close: float | None = None,
+    existing_stop_trigger: float | None = None,
+    atr14: float | None = None,
+    low_5d: float | None = None,
+    sma50: float | None = None,
+    holding_days: int | None = None,
+    has_target_leg: bool = False,
+    has_stop_leg: bool = False,
+    max_stop_pct: float = MAX_STOP_PCT,
+    brokerage_plan: str = DEFAULT_BROKERAGE_PLAN,
+) -> dict[str, Any]:
+    """Computes stepped profit-protect stop ratchet (monotonic) using exact brokerage plan costs."""
+    gain_pct = round(((ltp - fill) / fill) * 100.0, 2) if fill > 0 else 0.0
+    slot_val = max(1.0, qty * fill)
+    rt_ex_dp_pct = calc_delivery_roundtrip_pct(brokerage_plan)
+    dp_pct = (EST_DP_DEBIT_INR / slot_val) * 100.0
+    total_cost_pct = rt_ex_dp_pct + dp_pct
+    net_gain_pct = round(gain_pct - total_cost_pct, 2)
+    peak_px = max(v for v in (fill, ltp, high_close or 0.0) if v > 0) if (fill > 0 or ltp > 0) else ltp
+    initial_floor_pct = max_stop_pct - 0.5
+    initial_floor = fill * (1.0 - initial_floor_pct / 100.0) if fill > 0 else ltp * 0.965
+    net_breakeven_factor = 1.0 + (total_cost_pct + 0.10) / 100.0
+
+    if gain_pct >= 5.0:
+        tier = "TIER2_PROFIT_PROTECT(>=+5%)"
+        atr_trail = (peak_px - 1.0 * atr14) if (atr14 and atr14 > 0) else (peak_px * 0.978)
+        candidates_floor = [fill * 1.035, atr_trail]
+        if low_5d and low_5d < ltp:
+            candidates_floor.append(low_5d - tick)
+        raw_stop = min(max(candidates_floor), ltp * 0.995)
+    elif gain_pct >= 3.0:
+        tier = "TIER1_NET_BREAKEVEN(+3%_to_+5%)"
+        raw_stop = max(fill * net_breakeven_factor, peak_px * 0.970)
+    else:
+        tier = "TIER0_INITIAL_RISK(<+3%)"
+        raw_stop = max(initial_floor, ltp - 1.5 * atr14) if (atr14 and atr14 > 0) else initial_floor
+
+    if existing_stop_trigger and existing_stop_trigger > 0 and existing_stop_trigger < ltp:
+        raw_stop = max(raw_stop, existing_stop_trigger)
+
+    stop_trig, stop_lim, stop_note = snap_sell_gtt(raw_stop, ltp=ltp, side="STOP_SELL", tick=tick)
+    stop_dist_pct = round(max(0.0, ((ltp - (stop_trig or raw_stop)) / ltp) * 100.0), 2) if ltp > 0 else 0.0
+
+    raw_tgt = max(fill * 1.055 if fill > 0 else ltp * 1.055, ltp * 1.015)
+    tgt_trig, tgt_lim, _ = snap_sell_gtt(raw_tgt, ltp=ltp, side="TARGET_SELL", tick=tick)
+
+    below_50dma = bool(sma50 and sma50 > 0 and ltp < sma50)
+    stop_breached = bool(existing_stop_trigger and existing_stop_trigger > 0 and ltp <= existing_stop_trigger)
+    initial_floor_breached = bool((not has_stop_leg) and fill > 0 and ltp <= initial_floor)
+
+    if gain_pct <= -max_stop_pct or stop_breached or initial_floor_breached:
+        signal = "BREACH_STOP_REVIEW"
+    elif below_50dma and gain_pct < 0.0:
+        signal = "STRUCTURAL_BREAKDOWN_EXIT"
+    elif gain_pct >= 5.0:
+        signal = "PROFIT_PROTECT_OR_BOOK_TARGET"
+    elif holding_days is not None and holding_days >= TIME_STOP_TRADING_DAYS and gain_pct < 2.0:
+        signal = "TIME_STOP_ROTATE_REVIEW"
+    elif gain_pct >= 3.0 and (not has_stop_leg or (existing_stop_trigger or 0.0) < fill * (net_breakeven_factor - 0.001)):
+        signal = "RATCHET_STOP_TO_BREAKEVEN"
+    elif not has_stop_leg or not has_target_leg:
+        signal = "CONVERT_TO_OCO_PROTECT"
+    else:
+        signal = "HOLD_OCO_VALID"
+
+    return {
+        "ratchet_tier": tier,
+        "brokerage_plan": brokerage_plan,
+        "est_roundtrip_cost_pct": round(total_cost_pct, 2),
+        "net_breakeven_price": snap_to_tick(fill * net_breakeven_factor, tick, "up") if fill > 0 else None,
+        "unrealized_gain_pct": gain_pct,
+        "est_net_gain_pct": net_gain_pct,
+        "below_50dma": below_50dma,
+        "holding_trading_days": holding_days,
+        "recommended_oco_stop_trigger": stop_trig,
+        "recommended_oco_stop_limit": stop_lim,
+        "stop_distance_pct": stop_dist_pct,
+        "recommended_oco_target_trigger": tgt_trig,
+        "recommended_oco_target_limit": tgt_lim,
+        "rotation_signal": signal,
+        "stop_note": stop_note,
+    }
+
+
+def audit_and_evaluate(
     state: dict[str, Any],
     cur_dt: datetime.datetime | None = None,
+    market_map: dict[str, dict[str, Any]] | None = None,
     max_stale_hours: float = 24.0,
-) -> dict[str, Any]:
+    brokerage_plan: str = DEFAULT_BROKERAGE_PLAN,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     cur = cur_dt or now_ist()
+    mkt = market_map or {}
     holdings = [h for h in (state.get("holdings") or []) if isinstance(h, dict)]
-    sell_gtts = index_open_sell_gtts(state)
-    unique_sell_gtts = count_unique_open_sell_gtts(state)
     total_cap = float(state.get("total_capital_inr") or 100000.0)
     cost_basis = round(sum(_holding_cost_basis(h) for h in holdings), 2)
 
@@ -174,10 +400,9 @@ def audit_full_portfolio(
         o_ltp = o.get("ltp")
         open_buys_val += o_qty * o_lim
         if o_ltp is not None and o_trig > 0:
-            _, was_adj, adj_note = enforce_ltp_trigger_rule(
-                o_trig, float(o_ltp), side="BUY", tick=nse_tick_size(o_trig)
-            )
-            if was_adj:
+            tick, _ = monthly_nse_tick_size(o.get("prev_month_close"), float(o_ltp))
+            _, was_adj, adj_note = enforce_ltp_trigger_rule(o_trig, float(o_ltp), side="BUY", tick=tick)
+            if was_adj and adj_note:
                 warnings_list.append(f"Open BUY GTT {o.get('symbol', '')}: {adj_note}")
 
     open_buys_val = round(open_buys_val, 2)
@@ -191,13 +416,148 @@ def audit_full_portfolio(
     if committed > total_cap:
         warnings_list.append(f"Committed Rs.{committed:,.2f} exceeds capital cap Rs.{total_cap:,.2f}.")
 
-    return {
+    sector_exposure: dict[str, int] = {}
+    evaluations: list[dict[str, Any]] = []
+    unprotected_count = 0
+    missing_entry_date_count = 0
+
+    for h in holdings:
+        sym = str(h.get("symbol", "")).strip().upper()
+        icici = str(h.get("icici_code") or sym).strip().upper()
+        sec = normalize_sector(sym, h.get("sector"))
+        sector_exposure[sec] = sector_exposure.get(sec, 0) + 1
+
+        qty = int(h.get("qty") or 0)
+        fill = float(h.get("fill_price") or 0.0)
+        m_info = mkt.get(sym, {})
+        ltp = float(m_info.get("eod_close") or h.get("ltp") or fill)
+        tick, tick_src = monthly_nse_tick_size(
+            m_info.get("prev_month_close") if m_info.get("prev_month_close") is not None else h.get("prev_month_close"),
+            fallback_price=ltp,
+        )
+
+        target_leg, stop_leg = _collect_holding_sell_legs(h, state, ltp=ltp, fill=fill)
+        notes: list[str] = []
+
+        val_tgt_trig = val_tgt_lim = None
+        if target_leg:
+            t_tr = float(target_leg.get("trigger_price") or 0.0)
+            t_lm = float(target_leg.get("limit_price") or 0.0)
+            adj_t, was_adj_t, note_t = enforce_ltp_trigger_rule(t_tr, ltp=ltp, side="TARGET_SELL", tick=tick)
+            val_tgt_trig = adj_t
+            val_tgt_lim = _preserve_spread_limit(t_tr, t_lm, adj_t, tick, "TARGET_SELL") if was_adj_t else t_lm
+            if was_adj_t and note_t:
+                notes.append(note_t)
+
+        val_stp_trig = val_stp_lim = None
+        if stop_leg:
+            s_tr = float(stop_leg.get("trigger_price") or 0.0)
+            s_lm = float(stop_leg.get("limit_price") or 0.0)
+            adj_s, was_adj_s, note_s = enforce_ltp_trigger_rule(s_tr, ltp=ltp, side="STOP_SELL", tick=tick)
+            val_stp_trig = adj_s
+            val_stp_lim = _preserve_spread_limit(s_tr, s_lm, adj_s, tick, "STOP_SELL") if was_adj_s else s_lm
+            if was_adj_s and note_s:
+                notes.append(note_s)
+            if s_tr > 0 and s_lm > 0:
+                buf_pct = ((s_tr - s_lm) / s_tr) * 100.0
+                if buf_pct < 0.25:
+                    notes.append(
+                        f"Tight STOP_SELL limit buffer ({buf_pct:.2f}% < 0.25%); consider widening limit to avoid gap-down skip."
+                    )
+            if ltp > 0 and 0 < s_tr < ltp:
+                prox_pct = ((ltp - s_tr) / ltp) * 100.0
+                if prox_pct <= 0.35:
+                    notes.append(
+                        f"Active STOP_SELL trigger is razor-close to LTP ({prox_pct:.2f}%); monitor open closely."
+                    )
+
+        if target_leg and stop_leg:
+            oco_status = "OCO_PROTECTED"
+        elif target_leg and not stop_leg:
+            oco_status = "CRITICAL_UNPROTECTED_NO_STOP"
+            unprotected_count += 1
+            warnings_list.append(
+                f"{sym}: Active TARGET_SELL only (no exchange STOP_SELL leg). Convert to OCO GTT."
+            )
+        elif stop_leg and not target_leg:
+            oco_status = "MISSING_TARGET_LEG"
+            notes.append("Active STOP_SELL only; consider converting to dual-leg OCO with upside target.")
+        else:
+            oco_status = "CRITICAL_NO_SELL_GTT"
+            unprotected_count += 1
+            warnings_list.append(f"{sym}: No active Sell/OCO GTT on exchange.")
+
+        h_days = trading_days_between(h.get("entry_date") or h.get("buy_date"), cur.date())
+        if h_days is None:
+            missing_entry_date_count += 1
+            notes.append("Missing entry_date in portfolio_state.json; 15-session time-stop inactive.")
+        high_c = float(h.get("highest_close_since_entry") or 0.0) or None
+        plan = _compute_stepped_oco_plan(
+            fill=fill,
+            ltp=ltp,
+            qty=qty,
+            tick=tick,
+            high_close=high_c,
+            existing_stop_trigger=float(stop_leg.get("trigger_price") or 0.0) if stop_leg else None,
+            atr14=m_info.get("atr14"),
+            low_5d=m_info.get("low_5d"),
+            sma50=m_info.get("sma50"),
+            holding_days=h_days,
+            has_target_leg=target_leg is not None,
+            has_stop_leg=stop_leg is not None,
+            brokerage_plan=brokerage_plan,
+        )
+
+        evaluations.append({
+            "symbol": sym,
+            "icici_code": icici,
+            "sector": sec,
+            "qty": qty,
+            "fill_price": fill,
+            "ltp": ltp,
+            "tick_size": tick,
+            "tick_source": tick_src,
+            "oco_protection_status": oco_status,
+            "active_target_leg": (
+                {
+                    "trigger_price": float(target_leg.get("trigger_price") or 0.0),
+                    "limit_price": float(target_leg.get("limit_price") or 0.0),
+                    "validated_trigger": val_tgt_trig,
+                    "validated_limit": val_tgt_lim,
+                }
+                if target_leg
+                else None
+            ),
+            "active_stop_leg": (
+                {
+                    "trigger_price": float(stop_leg.get("trigger_price") or 0.0),
+                    "limit_price": float(stop_leg.get("limit_price") or 0.0),
+                    "validated_trigger": val_stp_trig,
+                    "validated_limit": val_stp_lim,
+                }
+                if stop_leg
+                else None
+            ),
+            "oco_plan": plan,
+            "rotation_signal": plan["rotation_signal"],
+            "notes": notes,
+        })
+
+    for sec_name, cnt in sector_exposure.items():
+        if cnt > 2:
+            warnings_list.append(f"High sector concentration: {cnt} holdings in {sec_name}.")
+
+    audit = {
         "state_age_hours": age_hrs,
         "post_settlement": is_post_settlement(cur),
+        "brokerage_plan": brokerage_plan,
+        "est_roundtrip_ex_dp_pct": calc_delivery_roundtrip_pct(brokerage_plan),
         "holdings_evaluated": len(holdings),
+        "unprotected_holdings_count": unprotected_count,
+        "missing_entry_date_count": missing_entry_date_count,
         "open_buy_gtts_tracked": len(open_buys_list),
-        "open_sell_gtts_tracked": unique_sell_gtts,
-        "open_sell_gtt_aliases_indexed": len(sell_gtts),
+        "open_sell_gtts_tracked": count_unique_open_sell_gtts(state),
+        "sector_exposure": sector_exposure,
         "total_capital_inr": total_cap,
         "holdings_cost_basis_inr": cost_basis,
         "open_buy_gtts_value_inr": open_buys_val,
@@ -206,132 +566,47 @@ def audit_full_portfolio(
         "over_cap": committed > total_cap,
         "warnings": warnings_list,
     }
-
-
-def _compute_trailing_stop_signal(
-    fill: float,
-    ltp: float,
-    high_close: float | None = None,
-    max_stop_pct: float = 4.0,
-) -> dict[str, Any] | None:
-    """Computes a ratcheting stop-loss trigger (<4.0% from reference/high) and rotation signal."""
-    ref_px = max(v for v in (fill, ltp, high_close or 0.0) if v > 0) if (fill > 0 or ltp > 0) else 0.0
-    if ref_px <= 0 or ltp <= 0:
-        return None
-    gain_pct = round(((ltp - fill) / fill) * 100.0, 2) if fill > 0 else 0.0
-    tick = nse_tick_size(ltp)
-    # Initial / ratcheted stop floor clamped within max_stop_pct (<4.0% default) below reference/peak
-    cushion_factor = max(0.005, (max_stop_pct - 0.5) / 100.0)
-    raw_stop = ref_px * (1.0 - cushion_factor)
-    if fill > 0 and ltp >= fill * 1.03:
-        # Ratchet stop up toward breakeven / locked gain once position is >= +3% green
-        raw_stop = max(raw_stop, fill * 1.01)
-    stop_trig, stop_lim, stop_note = snap_sell_gtt(raw_stop, ltp=ltp, side="STOP_SELL")
-    stop_dist_pct = round(max(0.0, ((ltp - (stop_trig or raw_stop)) / ltp) * 100.0), 2)
-
-    if gain_pct >= 5.0:
-        rotation_signal = "CONSIDER_TARGET_ROTATION"
-    elif gain_pct >= 1.5 and stop_dist_pct <= 2.5:
-        rotation_signal = "RATCHET_STOP_HOLD"
-    elif gain_pct < -max_stop_pct:
-        rotation_signal = "BREACH_STOP_REVIEW"
-    else:
-        rotation_signal = "HOLD_WITH_STOP"
-
-    return {
-        "unrealized_gain_pct": gain_pct,
-        "ratcheted_stop_trigger": stop_trig,
-        "ratcheted_stop_limit": stop_lim,
-        "stop_distance_pct": stop_dist_pct,
-        "rotation_signal": rotation_signal,
-        "stop_note": stop_note,
-    }
-
-def evaluate_holdings(state: dict[str, Any]) -> list[dict[str, Any]]:
-    sell_gtts = index_open_sell_gtts(state)
-    evaluations: list[dict[str, Any]] = []
-
-    for h in state.get("holdings") or []:
-        if not isinstance(h, dict):
-            continue
-        sym = str(h.get("symbol", "")).strip().upper()
-        icici = str(h.get("icici_code") or sym).strip().upper()
-        qty = int(h.get("qty") or 0)
-        fill = float(h.get("fill_price") or 0.0)
-        ltp = float(h.get("ltp") if h.get("ltp") is not None else fill)
-        active = sell_gtts.get(sym) or sell_gtts.get(icici)
-        notes: list[str] = []
-
-        if active:
-            trig = float(active.get("trigger_price") or 0.0)
-            lim = float(active.get("limit_price") or 0.0)
-            side = _classify_sell_side(active, trig, ltp)
-            adj_trig, was_adj, adj_note = enforce_ltp_trigger_rule(
-                trig, ltp, side=side, tick=nse_tick_size(trig or ltp)
-            )
-            adj_lim = _adjusted_limit_for_trigger(trig, lim, adj_trig, side) if was_adj else lim
-            if was_adj:
-                notes.append(adj_note)
-            status = "ACTIVE_GTT_VALID" if not was_adj else "ACTIVE_GTT_NEEDS_LTP_ADJUST"
-            high_c = float(h.get("highest_close_since_entry") or 0.0) or None
-            sig = _compute_trailing_stop_signal(fill, ltp, high_close=high_c)
-            evaluations.append({
-                "symbol": sym,
-                "icici_code": icici,
-                "qty": qty,
-                "fill_price": fill,
-                "ltp": ltp,
-                "active_sell_trigger": trig,
-                "active_sell_limit": lim,
-                "validated_trigger": adj_trig,
-                "validated_limit": adj_lim,
-                "side": side,
-                "status": status,
-                "trailing_stop": sig,
-                "rotation_signal": sig["rotation_signal"] if sig else "HOLD_WITH_STOP",
-                "notes": notes,
-            })
-        else:
-            raw_tgt = fill * 1.06 if fill > 0 else ltp * 1.06
-            s_trig, s_lim, note = snap_sell_gtt(raw_tgt, ltp=ltp, side="TARGET_SELL")
-            if note:
-                notes.append(note)
-            high_c = float(h.get("highest_close_since_entry") or 0.0) or None
-            sig = _compute_trailing_stop_signal(fill, ltp, high_close=high_c)
-            evaluations.append({
-                "symbol": sym,
-                "icici_code": icici,
-                "qty": qty,
-                "fill_price": fill,
-                "ltp": ltp,
-                "active_sell_trigger": None,
-                "active_sell_limit": None,
-                "suggested_target_trigger": s_trig,
-                "suggested_target_limit": s_lim,
-                "side": "TARGET_SELL",
-                "status": "NO_ACTIVE_SELL_GTT",
-                "trailing_stop": sig,
-                "rotation_signal": sig["rotation_signal"] if sig else "SET_TARGET_AND_STOP",
-                "notes": notes,
-            })
-
-    return evaluations
+    return audit, evaluations
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Full-portfolio rotation and GTT guardrail audit")
+    parser = argparse.ArgumentParser(description="Dual-leg OCO portfolio audit and stepped ratchet engine (v3.0.2)")
     parser.add_argument("--state", type=str, default=str(DEFAULT_STATE_PATH))
     parser.add_argument("--out-dir", type=str, default=str(DEFAULT_OUT_DIR))
     parser.add_argument("--trace-dir", type=str, default=str(DEFAULT_TRACE_DIR))
+    parser.add_argument(
+        "--brokerage-plan",
+        type=str,
+        default=DEFAULT_BROKERAGE_PLAN,
+        choices=sorted(BROKERAGE_PLAN_RATES_PCT.keys()),
+        help="ICICI Direct brokerage plan for net P&L and breakeven ratchet (default: MSAVER)",
+    )
+    parser.add_argument("--enrich-yfinance", action="store_true", help="Refresh EOD LTP, ATR-14, 50-SMA, and monthly ticks via yfinance")
     args = parser.parse_args()
 
     cur = now_ist()
     state = load_json(Path(args.state))
-    audit = audit_full_portfolio(state, cur_dt=cur)
-    evaluations = evaluate_holdings(state)
+    market_map: dict[str, dict[str, Any]] = {}
+    yf_status = "state_only"
+    if args.enrich_yfinance:
+        market_map, yf_status = enrich_holdings_with_yfinance(
+            state.get("holdings") or [],
+            drop_today_bar=not is_post_settlement(cur),
+            today_date=cur.date(),
+        )
+
+    audit, evaluations = audit_and_evaluate(
+        state,
+        cur_dt=cur,
+        market_map=market_map,
+        brokerage_plan=args.brokerage_plan,
+    )
+    audit["enrichment_status"] = yf_status
 
     stamp = cur.strftime("%Y%m%d_%H%M")
     payload = {
+        "script": "rotation_suggestion.py",
+        "version": "v3.0.2",
         "generated_at_ist": cur.isoformat(),
         "state_audit": audit,
         "holdings_evaluated": evaluations,
@@ -339,7 +614,9 @@ def main() -> None:
     out_path = write_json_crlf(Path(args.out_dir) / f"rotation_suggestion_{stamp}.json", payload)
     trace_path = write_json_crlf(Path(args.trace_dir) / f"rotation_trace_{stamp}.json", audit)
     print(
-        f"OK: {audit['holdings_evaluated']} holdings | {audit['open_sell_gtts_tracked']} open Sell GTTs | -> {out_path}"
+        f"OK: Plan={args.brokerage_plan} | {audit['holdings_evaluated']} holdings | "
+        f"{audit['unprotected_holdings_count']} unprotected (no stop) | "
+        f"cash Rs.{audit['remaining_cash_inr']:,.2f} -> {out_path}"
     )
     print(f"TRACE: {trace_path}")
 
