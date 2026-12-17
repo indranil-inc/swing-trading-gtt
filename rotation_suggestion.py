@@ -1,5 +1,6 @@
 """
 rotation_suggestion.py - Dual-Leg OCO Portfolio Audit & Stepped Ratchet Engine (v3.0.2)
+- Zero-flag deterministic routine mode: runs portfolio OCO audit and stepped ratchet directly.
 - Audits state/portfolio_state.json for capital exposure, sector concentration, and state age.
 - Tracks BOTH Target and Stop OCO legs; uses fill-anchored classification so gap-down stops stay STOP_SELL.
 - Canonicalizes symbol/icici_code aliases when deduplicating open Sell GTT counts.
@@ -10,7 +11,6 @@ rotation_suggestion.py - Dual-Leg OCO Portfolio Audit & Stepped Ratchet Engine (
 """
 from __future__ import annotations
 
-import argparse
 import datetime
 import json
 from pathlib import Path
@@ -18,7 +18,6 @@ from typing import Any
 
 from gtt_core import (
     BASE_DIR,
-    BROKERAGE_PLAN_RATES_PCT,
     DEFAULT_BROKERAGE_PLAN,
     EST_DP_DEBIT_INR,
     IST,
@@ -41,6 +40,7 @@ DEFAULT_OUT_DIR = BASE_DIR / "outputs"
 DEFAULT_TRACE_DIR = BASE_DIR / "traces"
 TIME_STOP_TRADING_DAYS = 15
 MAX_STOP_PCT = 4.0
+ENRICH_YFINANCE_BY_DEFAULT = True
 
 
 def load_json(path: Path) -> dict[str, Any]:
@@ -570,25 +570,11 @@ def audit_and_evaluate(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Dual-leg OCO portfolio audit and stepped ratchet engine (v3.0.2)")
-    parser.add_argument("--state", type=str, default=str(DEFAULT_STATE_PATH))
-    parser.add_argument("--out-dir", type=str, default=str(DEFAULT_OUT_DIR))
-    parser.add_argument("--trace-dir", type=str, default=str(DEFAULT_TRACE_DIR))
-    parser.add_argument(
-        "--brokerage-plan",
-        type=str,
-        default=DEFAULT_BROKERAGE_PLAN,
-        choices=sorted(BROKERAGE_PLAN_RATES_PCT.keys()),
-        help="ICICI Direct brokerage plan for net P&L and breakeven ratchet (default: MSAVER)",
-    )
-    parser.add_argument("--enrich-yfinance", action="store_true", help="Refresh EOD LTP, ATR-14, 50-SMA, and monthly ticks via yfinance")
-    args = parser.parse_args()
-
     cur = now_ist()
-    state = load_json(Path(args.state))
+    state = load_json(DEFAULT_STATE_PATH)
     market_map: dict[str, dict[str, Any]] = {}
     yf_status = "state_only"
-    if args.enrich_yfinance:
+    if ENRICH_YFINANCE_BY_DEFAULT:
         market_map, yf_status = enrich_holdings_with_yfinance(
             state.get("holdings") or [],
             drop_today_bar=not is_post_settlement(cur),
@@ -599,7 +585,7 @@ def main() -> None:
         state,
         cur_dt=cur,
         market_map=market_map,
-        brokerage_plan=args.brokerage_plan,
+        brokerage_plan=DEFAULT_BROKERAGE_PLAN,
     )
     audit["enrichment_status"] = yf_status
 
@@ -611,10 +597,10 @@ def main() -> None:
         "state_audit": audit,
         "holdings_evaluated": evaluations,
     }
-    out_path = write_json_crlf(Path(args.out_dir) / f"rotation_suggestion_{stamp}.json", payload)
-    trace_path = write_json_crlf(Path(args.trace_dir) / f"rotation_trace_{stamp}.json", audit)
+    out_path = write_json_crlf(DEFAULT_OUT_DIR / f"rotation_suggestion_{stamp}.json", payload)
+    trace_path = write_json_crlf(DEFAULT_TRACE_DIR / f"rotation_trace_{stamp}.json", audit)
     print(
-        f"OK: Plan={args.brokerage_plan} | {audit['holdings_evaluated']} holdings | "
+        f"OK: Plan={DEFAULT_BROKERAGE_PLAN} | {audit['holdings_evaluated']} holdings | "
         f"{audit['unprotected_holdings_count']} unprotected (no stop) | "
         f"cash Rs.{audit['remaining_cash_inr']:,.2f} -> {out_path}"
     )

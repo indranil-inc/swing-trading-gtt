@@ -1,5 +1,6 @@
 """
 opportunity_discovery.py - NIFTY 100 Swing Buy GTT Discovery Engine (v3.0.2)
+- Zero-flag deterministic routine mode: all defaults, data enrichment, and regime rules run directly.
 - Evaluates NIFTY 100 stocks with real composite alpha ranking (never overridden by stale cached scores):
   Relative Strength vs. NIFTY 50, 20-EMA/50-SMA trend & slope, Wilder RSI-14 pullback zone,
   volume accumulation, and ATR-normalized entry/stop structure.
@@ -12,7 +13,6 @@ opportunity_discovery.py - NIFTY 100 Swing Buy GTT Discovery Engine (v3.0.2)
 """
 from __future__ import annotations
 
-import argparse
 import datetime
 import json
 import math
@@ -22,7 +22,6 @@ from typing import Any
 
 from gtt_core import (
     BASE_DIR,
-    BROKERAGE_PLAN_RATES_PCT,
     DEFAULT_BROKERAGE_PLAN,
     EST_DP_DEBIT_INR,
     calc_delivery_roundtrip_pct,
@@ -59,6 +58,8 @@ EVENT_LOCKOUT_DAYS = 12
 MAX_NEW_PER_SECTOR = 1
 MAX_COMBINED_PER_SECTOR = 2
 MAX_CALENDAR_CHECKS = 40
+ENRICH_YFINANCE_BY_DEFAULT = True
+IGNORE_REGIME_BY_DEFAULT = False
 
 
 def load_json(path: Path) -> dict[str, Any]:
@@ -542,8 +543,6 @@ def evaluate_candidate(
     company_name = str(item.get("company_name") or item.get("companyName") or symbol).strip()
     if not symbol:
         return None, "missing_symbol", ["missing_symbol"]
-    if held_symbols and symbol in held_symbols:
-        return None, "already_held_in_portfolio", ["already_held_in_portfolio"]
 
     raw_close = item.get("close") if item.get("close") is not None else item.get("ref_close")
     close_px = _num_or_default(raw_close, 0.0)
@@ -822,48 +821,26 @@ def discover_opportunities(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="NIFTY 100 Alpha-Ranked Swing Buy GTT Discovery (v3.0.2)")
-    parser.add_argument("--cache", type=str, default=str(DEFAULT_CACHE_PATH))
-    parser.add_argument("--state", type=str, default=str(DEFAULT_STATE_PATH))
-    parser.add_argument("--out-dir", type=str, default=str(DEFAULT_OUT_DIR))
-    parser.add_argument("--trace-dir", type=str, default=str(DEFAULT_TRACE_DIR))
-    parser.add_argument("--capital", type=float, default=TOTAL_CAPITAL_INR)
-    parser.add_argument("--max-slots", type=int, default=MAX_SLOTS)
-    parser.add_argument("--min-net-rr", type=float, default=MIN_NET_RR_RATIO, help="Minimum net R:R ratio after plan charges (default: 1.00)")
-    parser.add_argument(
-        "--brokerage-plan",
-        type=str,
-        default=DEFAULT_BROKERAGE_PLAN,
-        choices=sorted(BROKERAGE_PLAN_RATES_PCT.keys()),
-        help="ICICI Direct brokerage plan for net R:R calculation (default: MSAVER)",
-    )
-    parser.add_argument("--enrich-yfinance", action="store_true", help="Fetch daily NSE bars/indicators via yfinance")
-    parser.add_argument("--ignore-regime", action="store_true", help="Ignore NIFTY 50 / VIX / breadth regime slot throttle")
-    parser.add_argument("--allow-held", action="store_true", help="Allow currently held symbols in Buy GTT output")
-    args = parser.parse_args()
-
     cur = now_ist()
-    cache_data = load_json(Path(args.cache))
-    state_data = load_json(Path(args.state)) if args.state else {}
+    cache_data = load_json(DEFAULT_CACHE_PATH)
+    state_data = load_json(DEFAULT_STATE_PATH)
     held_syms, existing_sectors, avail_cash = _extract_portfolio_context(state_data)
-    if args.allow_held:
-        held_syms = set()
 
     raw_items = _extract_universe_items(cache_data)
     yf_bar_date: str | None = None
     yf_status = "cache_only"
     yf_failures: dict[str, str] = {}
-    regime = compute_market_regime(None, None, None, base_max_slots=args.max_slots)
+    regime = compute_market_regime(None, None, None, base_max_slots=MAX_SLOTS)
 
-    if getattr(args, "enrich_yfinance", False):
+    if ENRICH_YFINANCE_BY_DEFAULT:
         raw_items, yf_bar_date, yf_status, yf_failures, regime = enrich_with_yfinance(
             raw_items,
             drop_today_bar=not is_post_settlement(cur),
             today_date=cur.date(),
-            base_max_slots=args.max_slots,
+            base_max_slots=MAX_SLOTS,
         )
 
-    eff_slots = args.max_slots if args.ignore_regime else int(regime["effective_max_slots"])
+    eff_slots = MAX_SLOTS if IGNORE_REGIME_BY_DEFAULT else int(regime["effective_max_slots"])
     enriched_cache = dict(cache_data)
     enriched_cache["constituents"] = raw_items
 
@@ -871,16 +848,16 @@ def main() -> None:
 
     selected, rejected, unselected_survivors, cal_checked, rel_atr_meta = discover_opportunities(
         enriched_cache,
-        total_capital_inr=args.capital,
-        max_slots=args.max_slots,
+        total_capital_inr=TOTAL_CAPITAL_INR,
+        max_slots=MAX_SLOTS,
         effective_max_slots=eff_slots,
         held_symbols=held_syms,
         existing_sector_counts=existing_sectors,
         available_cash_inr=avail_cash,
-        lazy_calendar_ref_date=(cur.date() if getattr(args, "enrich_yfinance", False) else None),
-        brokerage_plan=args.brokerage_plan,
+        lazy_calendar_ref_date=(cur.date() if ENRICH_YFINANCE_BY_DEFAULT else None),
+        brokerage_plan=DEFAULT_BROKERAGE_PLAN,
         recompute_from_bars=True,
-        min_net_rr=args.min_net_rr,
+        min_net_rr=MIN_NET_RR_RATIO,
         india_vix=vix_for_rel_atr,
     )
 
@@ -891,7 +868,7 @@ def main() -> None:
         "executed_at_ist": cur.isoformat(),
         "pre_4pm_previous_day_mode": not is_post_settlement(cur),
         "latest_eod_bar_date": eod_date,
-        "universe_source": f"cache({Path(args.cache).name})",
+        "universe_source": f"cache({DEFAULT_CACHE_PATH.name})",
         "enrichment_status": yf_status,
         "enrichment_failures_count": len(yf_failures),
         "calendar_checked_survivors": cal_checked,
@@ -929,11 +906,11 @@ def main() -> None:
         "script": "opportunity_discovery.py",
         "version": "v3.0.2",
         "generated_at_ist": cur.isoformat(),
-        "brokerage_plan": args.brokerage_plan,
-        "min_net_rr_ratio": args.min_net_rr,
-        "est_roundtrip_ex_dp_pct": calc_delivery_roundtrip_pct(args.brokerage_plan),
-        "total_capital_inr": args.capital,
-        "base_max_slots": args.max_slots,
+        "brokerage_plan": DEFAULT_BROKERAGE_PLAN,
+        "min_net_rr_ratio": MIN_NET_RR_RATIO,
+        "est_roundtrip_ex_dp_pct": calc_delivery_roundtrip_pct(DEFAULT_BROKERAGE_PLAN),
+        "total_capital_inr": TOTAL_CAPITAL_INR,
+        "base_max_slots": MAX_SLOTS,
         "effective_max_slots": eff_slots,
         "relative_atr_config": rel_atr_meta,
         "market_regime": regime,
@@ -948,8 +925,8 @@ def main() -> None:
         "script": "opportunity_discovery.py",
         "version": "v3.0.2",
         "generated_at_ist": cur.isoformat(),
-        "brokerage_plan": args.brokerage_plan,
-        "min_net_rr_ratio": args.min_net_rr,
+        "brokerage_plan": DEFAULT_BROKERAGE_PLAN,
+        "min_net_rr_ratio": MIN_NET_RR_RATIO,
         "relative_atr_config": rel_atr_meta,
         "market_regime": regime,
         "feed_freshness": feed_freshness,
@@ -962,10 +939,10 @@ def main() -> None:
         "rejected": rejected,
     }
 
-    out_path = write_json_crlf(Path(args.out_dir) / f"opportunity_discovery_{stamp}.json", output_payload)
-    trace_path = write_json_crlf(Path(args.trace_dir) / f"opportunity_trace_{stamp}.json", trace_payload)
+    out_path = write_json_crlf(DEFAULT_OUT_DIR / f"opportunity_discovery_{stamp}.json", output_payload)
+    trace_path = write_json_crlf(DEFAULT_TRACE_DIR / f"opportunity_trace_{stamp}.json", trace_payload)
     print(
-        f"OK: Plan={args.brokerage_plan} | Regime={regime['label']} (slots={eff_slots}) | "
+        f"OK: Plan={DEFAULT_BROKERAGE_PLAN} | Regime={regime['label']} (slots={eff_slots}) | "
         f"MaxATR={rel_atr_meta['effective_max_atr_pct']:.2f}% | "
         f"{len(selected)} buy GTT candidates (sit_out={len(selected) == 0}) -> {out_path}"
     )
