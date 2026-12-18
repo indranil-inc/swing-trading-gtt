@@ -4,21 +4,22 @@ gtt-swing-routine.py - Daily Runner for ICICI Direct GTT Swing System (v3.0.2)
 - Filters timestamped JSON outputs strictly via regex so non-timestamped files never hijack the brief.
 - Strictly deterministic (no LLM dependency) and writes strict CRLF JSON logs to traces/.
 """
-from __future__ import annotations
-
 import json
 from pathlib import Path
 import re
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, cast
 
 from gtt_core import (
     BASE_DIR,
     DEFAULT_BROKERAGE_PLAN,
+    as_dict_list,
+    as_str_dict,
     is_post_settlement,
     now_ist,
+    safe_float,
     write_json_crlf,
 )
 
@@ -44,8 +45,8 @@ def _latest_json(directory: Path, prefix: str) -> dict[str, Any]:
     if not files:
         return {}
     try:
-        data = json.loads(files[-1].read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
+        data: object = json.loads(files[-1].read_text(encoding="utf-8"))
+        return as_str_dict(data)
     except Exception:
         return {}
 
@@ -53,29 +54,30 @@ def _latest_json(directory: Path, prefix: str) -> dict[str, Any]:
 def _print_console_brief(out_dir: Path) -> None:
     opp = _latest_json(out_dir, "opportunity_discovery_")
     rot = _latest_json(out_dir, "rotation_suggestion_")
-    regime = opp.get("market_regime") or {}
-    cands = opp.get("top_buy_gtt_candidates") or []
-    audit = rot.get("state_audit") or {}
-    holds = rot.get("holdings_evaluated") or []
+    regime = as_str_dict(opp.get("market_regime"))
+    cands = as_dict_list(opp.get("top_buy_gtt_candidates"))
+    audit = as_str_dict(rot.get("state_audit"))
+    holds = as_dict_list(rot.get("holdings_evaluated"))
 
     print("\n" + "=" * 92)
     print(
         f"EXECUTIVE BRIEF | Plan: {opp.get('brokerage_plan', DEFAULT_BROKERAGE_PLAN)} | "
         f"Regime: {regime.get('label', 'N/A')} (Slots: {opp.get('effective_max_slots', 'N/A')}) | "
-        f"Remaining Cash: Rs.{float(audit.get('remaining_cash_inr') or 0.0):,.2f}"
+        f"Remaining Cash: Rs.{safe_float(audit.get('remaining_cash_inr')):,.2f}"
     )
     print("=" * 92)
 
     if cands:
         print("Top Buy GTT Candidates:")
         for c in cands:
-            can_fund = c.get("can_fund_with_current_cash")
+            can_fund: object = c.get("can_fund_with_current_cash")
             cash_tag = "OK" if can_fund is True else ("NEEDS_CASH" if can_fund is False else "UNKNOWN")
             print(
-                f"  - {c['symbol']:<11} [{c.get('sector',''):<11}] "
-                f"Trig {c['trigger']:>8.2f} | Lim {c['limit_price']:>8.2f} | Qty {c['quantity']:>3} | "
-                f"Stop {c['initial_stop_trigger']:>8.2f} ({c['initial_stop_pct']:.2f}%) | "
-                f"NetR:R {c.get('net_rr_ratio', 0):.2f} | Score {c['quant_score']:>5.1f} | {cash_tag}"
+                f"  - {str(c.get('symbol', '')):<11} [{str(c.get('sector', '')):<11}] "
+                f"Trig {safe_float(c.get('trigger')):>8.2f} | Lim {safe_float(c.get('limit_price')):>8.2f} | "
+                f"Qty {int(safe_float(c.get('quantity'))):>3} | "
+                f"Stop {safe_float(c.get('initial_stop_trigger')):>8.2f} ({safe_float(c.get('initial_stop_pct')):.2f}%) | "
+                f"NetR:R {safe_float(c.get('net_rr_ratio')):.2f} | Score {safe_float(c.get('quant_score')):>5.1f} | {cash_tag}"
             )
     else:
         print("Top Buy GTT Candidates: NONE (sit_out=True)")
@@ -83,16 +85,17 @@ def _print_console_brief(out_dir: Path) -> None:
     if holds:
         print("\nPortfolio OCO & Rotation Signals:")
         for h in holds:
-            plan = h.get("oco_plan") or {}
+            plan = as_str_dict(h.get("oco_plan"))
             print(
-                f"  - {h['symbol']:<11} [{h.get('oco_protection_status','')}] "
-                f"Gain {float(plan.get('unrealized_gain_pct') or 0.0):+6.2f}% "
-                f"(Net {float(plan.get('est_net_gain_pct') or 0.0):+6.2f}%) | "
+                f"  - {str(h.get('symbol', '')):<11} [{str(h.get('oco_protection_status', ''))}] "
+                f"Gain {safe_float(plan.get('unrealized_gain_pct')):+6.2f}% "
+                f"(Net {safe_float(plan.get('est_net_gain_pct')):+6.2f}%) | "
                 f"Rec Stop {plan.get('recommended_oco_stop_trigger')} | "
                 f"Signal: {h.get('rotation_signal')}"
             )
 
-    warnings = audit.get("warnings") or []
+    raw_warnings: object = audit.get("warnings")
+    warnings = cast(list[object], raw_warnings) if isinstance(raw_warnings, list) else []
     if warnings:
         print("\nWarnings:")
         for w in warnings:
@@ -141,7 +144,7 @@ def main() -> None:
         s_t0 = time.perf_counter()
         print(f"\n--- Running {script_name} ---")
         cmd = build_child_args(script_name)
-        proc = subprocess.run(cmd, cwd=str(BASE_DIR))
+        proc = subprocess.run(cmd, cwd=str(BASE_DIR), check=False)
         s_sec = round(time.perf_counter() - s_t0, 2)
         steps.append({"script": script_name, "exit_code": proc.returncode, "elapsed_sec": s_sec})
 

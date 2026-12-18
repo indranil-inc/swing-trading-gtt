@@ -1,16 +1,18 @@
 {
-  "last_updated_ist": "2026-12-17T17:30:00+05:30",
+  "last_updated_ist": "2026-12-18T18:45:00+05:30",
   "total_capital_inr": 100000.0,
   "holdings": [
     {
       "symbol": "ZYDUSLIFE",
       "icici_code": "CADHEA",
       "sector": "PHARMA",
+      "hold_mode": "SWING",
       "qty": 20,
       "fill_price": 1249.5,
-      "ltp": 1333.5,
+      "ltp": 1339.3,
       "entry_date": "2026-12-16",
       "active_sell_gtt": {
+        "side": "TARGET_SELL",
         "trigger_price": 1349.5,
         "limit_price": 1346.8,
         "status": "Active"
@@ -20,11 +22,13 @@
       "symbol": "UNIONBANK",
       "icici_code": "UNIBAN",
       "sector": "FINANCIALS",
+      "hold_mode": "SWING",
       "qty": 112,
       "fill_price": 202.85,
-      "ltp": 198.94,
+      "ltp": 206.5,
       "entry_date": "2026-12-16",
       "active_sell_gtt": {
+        "side": "TARGET_SELL",
         "trigger_price": 217.05,
         "limit_price": 216.61,
         "status": "Active"
@@ -34,11 +38,13 @@
       "symbol": "M&M",
       "icici_code": "MAHMAH",
       "sector": "AUTO",
+      "hold_mode": "SWING",
       "qty": 7,
       "fill_price": 3484.1,
-      "ltp": 3492.4,
+      "ltp": 3462.0,
       "entry_date": "2026-12-16",
       "active_sell_gtt": {
+        "side": "TARGET_SELL",
         "trigger_price": 3710.6,
         "limit_price": 3703.1,
         "status": "Active"
@@ -48,13 +54,17 @@
       "symbol": "ADANIPORTS",
       "icici_code": "ADAPOR",
       "sector": "INFRA",
+      "hold_mode": "POSITIONAL",
+      "hold_until": "2027-01-07",
+      "catalyst_note": "Positional hold through Jan 7, 2027",
       "qty": 15,
       "fill_price": 1848.8,
-      "ltp": 1832.2,
+      "ltp": 1825.4,
       "entry_date": "2026-12-16",
       "active_sell_gtt": {
-        "trigger_price": 1827.6,
-        "limit_price": 1824.9,
+        "side": "TARGET_SELL",
+        "trigger_price": 1972.0,
+        "limit_price": 1968.0,
         "status": "Active"
       }
     }

@@ -11,25 +11,27 @@ opportunity_discovery.py - NIFTY 100 Swing Buy GTT Discovery Engine (v3.0.2)
 - Lazily checks .calendar on EVERY candidate reaching final selection (sector cap checked first, zero spill-over).
 - Writes strict CRLF JSON output and feed/execution trace files.
 """
-from __future__ import annotations
-
 import datetime
 import json
 import math
 from pathlib import Path
 from statistics import median
-from typing import Any
+from typing import Any, cast
 
 from gtt_core import (
     BASE_DIR,
     DEFAULT_BROKERAGE_PLAN,
     EST_DP_DEBIT_INR,
+    as_dict_list,
+    as_str_dict,
     calc_delivery_roundtrip_pct,
     compute_prev_month_close,
     is_post_settlement,
     monthly_nse_tick_size,
     normalize_sector,
     now_ist,
+    opt_float,
+    safe_float,
     snap_buy_gtt,
     snap_sell_gtt,
     snap_to_tick,
@@ -62,24 +64,31 @@ ENRICH_YFINANCE_BY_DEFAULT = True
 IGNORE_REGIME_BY_DEFAULT = False
 
 
+def _load_pandas() -> Any:
+    import pandas as pd  # type: ignore[import-untyped]
+
+    return pd
+
+
+def _load_yfinance() -> Any:
+    import yfinance as yf  # type: ignore[import-untyped]
+
+    return yf
+
+
 def load_json(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
-    return json.loads(path.read_text(encoding="utf-8"))
+    raw: object = json.loads(path.read_text(encoding="utf-8"))
+    return as_str_dict(raw)
 
 
-def _num_or_default(val: Any, default: float) -> float:
-    if val is None or isinstance(val, bool):
-        return default
-    try:
-        parsed = float(val)
-        return parsed if math.isfinite(parsed) else default
-    except (TypeError, ValueError):
-        return default
+def _num_or_default(val: object, default: float) -> float:
+    return safe_float(val, default)
 
 
 def _extract_universe_items(cache_data: dict[str, Any]) -> list[dict[str, Any]]:
-    raw = (
+    raw: object = (
         cache_data.get("constituents")
         if cache_data.get("constituents") is not None
         else (cache_data.get("stocks") if cache_data.get("stocks") is not None else cache_data.get("items"))
@@ -87,13 +96,13 @@ def _extract_universe_items(cache_data: dict[str, Any]) -> list[dict[str, Any]]:
     if not isinstance(raw, list):
         return []
     items: list[dict[str, Any]] = []
-    for entry in raw:
+    for entry in cast(list[object], raw):
         if isinstance(entry, dict):
-            merged: dict[str, Any] = dict(entry)
+            merged: dict[str, Any] = dict(cast(dict[str, Any], entry))
             for nested_key in ("metrics", "quant", "indicators", "bar"):
-                nested = entry.get(nested_key)
+                nested: object = merged.get(nested_key)
                 if isinstance(nested, dict):
-                    for k, v in nested.items():
+                    for k, v in cast(dict[str, Any], nested).items():
                         merged.setdefault(k, v)
             items.append(merged)
         elif isinstance(entry, str) and entry.strip():
@@ -112,15 +121,13 @@ def compute_relative_atr_max(
     """Computes a bounded market-relative ATR% ceiling from universe median ATR% and India VIX."""
     valid_atrs: list[float] = []
     for it in items:
-        if not isinstance(it, dict):
-            continue
         v = _num_or_default(it.get("atr_pct"), 0.0)
         if v > 0:
             valid_atrs.append(v)
 
     med_atr = float(median(valid_atrs)) if valid_atrs else 2.00
     atr_ratio = med_atr / 2.00
-    vix_clean = float(india_vix) if (india_vix is not None and math.isfinite(float(india_vix)) and float(india_vix) > 0) else None
+    vix_clean = india_vix if (india_vix is not None and math.isfinite(india_vix) and india_vix > 0) else None
     vix_ratio = (vix_clean / 14.0) if vix_clean is not None else 1.0
 
     regime_factor = 0.65 * atr_ratio + 0.35 * vix_ratio
@@ -164,17 +171,16 @@ def _compute_slot_size(
 
 def _compute_rsi14_series(close_s: Any) -> float:
     try:
-        import numpy as np
-        import pandas as pd
-        delta = close_s.diff()
-        gain = delta.clip(lower=0.0)
-        loss = -delta.clip(upper=0.0)
-        avg_gain = gain.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
-        avg_loss = loss.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
-        rs = avg_gain / avg_loss.replace(0, np.nan)
-        rsi = 100.0 - (100.0 / (1.0 + rs))
-        val = rsi.iloc[-1]
-        return float(val) if pd.notna(val) else 50.0
+        pd = _load_pandas()
+        delta: Any = close_s.diff()
+        gain: Any = delta.clip(lower=0.0)
+        loss: Any = -delta.clip(upper=0.0)
+        avg_gain: Any = gain.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+        avg_loss: Any = loss.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+        rs: Any = avg_gain / avg_loss.replace(0, float("nan"))
+        rsi: Any = 100.0 - (100.0 / (1.0 + rs))
+        val: Any = rsi.iloc[-1]
+        return float(val) if bool(pd.notna(val)) else 50.0
     except Exception:
         return 50.0
 
@@ -182,9 +188,9 @@ def _compute_rsi14_series(close_s: Any) -> float:
 def _compute_wilder_atr14(df: Any) -> float:
     """Wilder's RMA (14-period) ATR matching NSE/TradingView standard."""
     try:
-        import pandas as pd
-        prev_close = df["Close"].shift(1)
-        tr = pd.concat(
+        pd = _load_pandas()
+        prev_close: Any = df["Close"].shift(1)
+        tr: Any = pd.concat(
             [
                 df["High"] - df["Low"],
                 (df["High"] - prev_close).abs(),
@@ -192,13 +198,13 @@ def _compute_wilder_atr14(df: Any) -> float:
             ],
             axis=1,
         ).max(axis=1)
-        atr = tr.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean().iloc[-1]
-        return float(atr) if pd.notna(atr) else float((df["High"] - df["Low"]).tail(14).mean())
+        atr: Any = tr.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean().iloc[-1]
+        return float(atr) if bool(pd.notna(atr)) else float((df["High"] - df["Low"]).tail(14).mean())
     except Exception:
         return 0.0
 
 
-def _coerce_to_date(val: Any) -> datetime.date | None:
+def _coerce_to_date(val: object) -> datetime.date | None:
     """Parses datetime, date, pandas.Timestamp, numpy.datetime64, or ISO date strings safely."""
     if val is None or isinstance(val, bool):
         return None
@@ -206,9 +212,12 @@ def _coerce_to_date(val: Any) -> datetime.date | None:
         return val.date()
     if isinstance(val, datetime.date):
         return val
-    if hasattr(val, "date") and callable(val.date):
+    date_attr = getattr(val, "date", None)
+    if callable(date_attr):
         try:
-            d = val.date()
+            d = date_attr()
+            if isinstance(d, datetime.datetime):
+                return d.date()
             if isinstance(d, datetime.date):
                 return d
         except Exception:
@@ -226,12 +235,13 @@ def _extract_days_to_event_from_ticker(tkr_obj: Any, ref_date: datetime.date) ->
     """Best-effort upcoming event calendar hook (earnings/ex-dividend) returning non-negative days or None."""
     candidate_dates: list[datetime.date] = []
     try:
-        cal = getattr(tkr_obj, "calendar", None)
+        cal: object = getattr(tkr_obj, "calendar", None)
         if isinstance(cal, dict):
+            cal_dict = cast(dict[str, Any], cal)
             for k in ("Earnings Date", "Ex-Dividend Date", "Dividend Date"):
-                vals = cal.get(k)
+                vals: object = cal_dict.get(k)
                 if isinstance(vals, (list, tuple)):
-                    for v in vals:
+                    for v in cast(list[object] | tuple[object, ...], vals):
                         dt = _coerce_to_date(v)
                         if dt is not None:
                             candidate_dates.append(dt)
@@ -240,7 +250,8 @@ def _extract_days_to_event_from_ticker(tkr_obj: Any, ref_date: datetime.date) ->
                     if dt is not None:
                         candidate_dates.append(dt)
         elif cal is not None and getattr(cal, "empty", True) is False:
-            for _, row in cal.iterrows():
+            cal_df: Any = cal
+            for _, row in cal_df.iterrows():
                 for v in row.values:
                     dt = _coerce_to_date(v)
                     if dt is not None:
@@ -292,21 +303,24 @@ def compute_market_regime(
     base_max_slots: int = MAX_SLOTS,
 ) -> dict[str, Any]:
     """Deterministic broad-market regime gate throttling slot exposure in choppy/risk-off tapes."""
-    regime = {
+    notes: list[str] = []
+    vix: float | None = round(vix_close, 2) if (vix_close is not None and math.isfinite(vix_close)) else None
+    breadth: float | None = round(breadth_above_50dma_pct, 1) if breadth_above_50dma_pct is not None else None
+    regime: dict[str, Any] = {
         "label": "NEUTRAL",
         "effective_max_slots": base_max_slots,
         "nifty_close": None,
         "nifty_ema20": None,
         "nifty_sma50": None,
-        "india_vix": round(vix_close, 2) if (vix_close is not None and math.isfinite(vix_close)) else None,
-        "breadth_above_50dma_pct": round(breadth_above_50dma_pct, 1) if breadth_above_50dma_pct is not None else None,
-        "notes": [],
+        "india_vix": vix,
+        "breadth_above_50dma_pct": breadth,
+        "notes": notes,
     }
     if nifty_df is None or getattr(nifty_df, "empty", True) or len(nifty_df) < 20:
-        regime["notes"].append("NIFTY 50 benchmark unavailable; using base slot cap.")
+        notes.append("NIFTY 50 benchmark unavailable; using base slot cap.")
         return regime
 
-    c = nifty_df["Close"].astype(float)
+    c: Any = nifty_df["Close"].astype(float)
     n_close = float(c.iloc[-1])
     n_ema20 = float(c.ewm(span=20, adjust=False).mean().iloc[-1])
     n_sma50 = float(c.rolling(min(50, len(c))).mean().iloc[-1])
@@ -314,28 +328,25 @@ def compute_market_regime(
     regime["nifty_ema20"] = round(n_ema20, 2)
     regime["nifty_sma50"] = round(n_sma50, 2)
 
-    vix = regime["india_vix"]
-    breadth = regime["breadth_above_50dma_pct"]
-
     if (vix is not None and vix > 20.0) or (n_close < n_sma50 and breadth is not None and breadth < 35.0):
         regime["label"] = "RISK_OFF"
         regime["effective_max_slots"] = 0
-        regime["notes"].append("Risk-off tape (VIX > 20 or NIFTY < 50-SMA with weak breadth <35%): sit out.")
+        notes.append("Risk-off tape (VIX > 20 or NIFTY < 50-SMA with weak breadth <35%): sit out.")
     elif n_close >= n_ema20 and (breadth is None or breadth >= 50.0) and (vix is None or vix <= 18.0):
         regime["label"] = "RISK_ON"
         regime["effective_max_slots"] = base_max_slots
-        regime["notes"].append("Healthy trend & breadth: full slot allocation enabled.")
+        notes.append("Healthy trend & breadth: full slot allocation enabled.")
     else:
         regime["label"] = "CAUTION"
         regime["effective_max_slots"] = min(base_max_slots, max(1, base_max_slots // 2))
-        regime["notes"].append("Mixed trend/breadth or elevated VIX (18-20): throttled to half slots.")
+        notes.append("Mixed trend/breadth or elevated VIX (18-20): throttled to half slots.")
     return regime
 
 
 def enrich_with_yfinance(
     items: list[dict[str, Any]],
     drop_today_bar: bool = False,
-    today_date: Any = None,
+    today_date: datetime.date | None = None,
     base_max_slots: int = MAX_SLOTS,
 ) -> tuple[list[dict[str, Any]], str | None, str, dict[str, str], dict[str, Any]]:
     """Bulk EOD bar & split-adjusted indicator enrichment from yfinance (<SYMBOL>.NS + ^NSEI + ^INDIAVIX)."""
@@ -343,8 +354,8 @@ def enrich_with_yfinance(
     default_regime = compute_market_regime(None, None, None, base_max_slots=base_max_slots)
 
     try:
-        import pandas as pd
-        import yfinance as yf
+        pd = _load_pandas()
+        yf = _load_yfinance()
     except Exception as exc:
         msg = f"yfinance_unavailable({exc})"
         for it in items:
@@ -359,7 +370,7 @@ def enrich_with_yfinance(
 
     tickers = [f"{s}.NS" for s in symbols] + ["^NSEI", "^INDIAVIX"]
     try:
-        raw = yf.download(
+        raw: Any = yf.download(
             tickers=tickers,
             period="6mo",
             interval="1d",
@@ -381,40 +392,40 @@ def enrich_with_yfinance(
         return items, None, msg, failures, default_regime
 
     is_multi = isinstance(raw.columns, pd.MultiIndex)
-    top_level = set(raw.columns.get_level_values(0)) if is_multi else set()
-    ref_dt = today_date if isinstance(today_date, datetime.date) else now_ist().date()
+    top_level: set[Any] = set(raw.columns.get_level_values(0)) if is_multi else set()
+    ref_dt = today_date if today_date is not None else now_ist().date()
 
     def _clean_frame(tkr_key: str) -> Any:
-        df_t = raw[tkr_key] if is_multi and tkr_key in top_level else None
+        df_t: Any = raw[tkr_key] if is_multi and tkr_key in top_level else None
         if df_t is None or getattr(df_t, "empty", True):
             return None
         df_t = df_t.dropna(subset=["Close"]).copy()
         if drop_today_bar and today_date is not None:
-            bar_dates = pd.Index([ts.date() for ts in df_t.index])
+            bar_dates: Any = pd.Index([ts.date() for ts in df_t.index])
             df_t = df_t.loc[bar_dates < today_date]
         return df_t if not df_t.empty else None
 
-    nifty_df = _clean_frame("^NSEI")
-    vix_df = _clean_frame("^INDIAVIX")
-    vix_close = float(vix_df["Close"].iloc[-1]) if (vix_df is not None and len(vix_df) > 0) else None
+    nifty_df: Any = _clean_frame("^NSEI")
+    vix_df: Any = _clean_frame("^INDIAVIX")
+    vix_close: float | None = float(vix_df["Close"].iloc[-1]) if (vix_df is not None and len(vix_df) > 0) else None
 
     nifty_ret_20 = 0.0
     nifty_ret_60 = 0.0
     if nifty_df is not None and len(nifty_df) >= 21:
-        nc = nifty_df["Close"].astype(float)
+        nc: Any = nifty_df["Close"].astype(float)
         nifty_ret_20 = (float(nc.iloc[-1]) / float(nc.iloc[-21]) - 1.0) * 100.0
         if len(nc) >= 61:
             nifty_ret_60 = (float(nc.iloc[-1]) / float(nc.iloc[-61]) - 1.0) * 100.0
 
     enriched_map: dict[str, dict[str, Any]] = {}
-    latest_bar_dt = None
+    latest_bar_dt: datetime.date | None = None
     above_50_cnt = 0
     valid_breadth_cnt = 0
 
     for sym in symbols:
         tkr = f"{sym}.NS"
         try:
-            df_raw = _clean_frame(tkr)
+            df_raw: Any = _clean_frame(tkr)
             if df_raw is None:
                 failures[sym] = "no_bar_data"
                 continue
@@ -422,17 +433,17 @@ def enrich_with_yfinance(
             if len(df_raw) < 25:
                 failures[sym] = f"insufficient_bars({len(df_raw)}<25)"
                 continue
-            raw_close_s = df_raw["Close"].astype(float)
+            raw_close_s: Any = df_raw["Close"].astype(float)
             close_px = float(raw_close_s.iloc[-1])
             if close_px <= 0 or not math.isfinite(close_px):
                 failures[sym] = "invalid_close_bar"
                 continue
-            bar_dt = df_raw.index[-1].date()
+            bar_dt: datetime.date = df_raw.index[-1].date()
             if latest_bar_dt is None or bar_dt > latest_bar_dt:
                 latest_bar_dt = bar_dt
 
-            df_adj = split_adjust_ohlc(df_raw)
-            adj_close_s = df_adj["Close"].astype(float)
+            df_adj: Any = split_adjust_ohlc(df_raw)
+            adj_close_s: Any = df_adj["Close"].astype(float)
             adj_close_px = float(adj_close_s.iloc[-1])
             scale_to_raw = (close_px / adj_close_px) if adj_close_px > 0 else 1.0
 
@@ -442,7 +453,7 @@ def enrich_with_yfinance(
 
             ema10_adj = float(adj_close_s.ewm(span=10, adjust=False).mean().iloc[-1])
             ema20_adj = float(adj_close_s.ewm(span=20, adjust=False).mean().iloc[-1])
-            sma50_s = adj_close_s.rolling(min(50, len(adj_close_s))).mean()
+            sma50_s: Any = adj_close_s.rolling(min(50, len(adj_close_s))).mean()
             sma50_adj = float(sma50_s.iloc[-1])
             if len(sma50_s) >= 11 and float(sma50_s.iloc[-11]) > 0:
                 sma50_slope = ((sma50_adj / float(sma50_s.iloc[-11])) - 1.0) * 100.0
@@ -462,20 +473,20 @@ def enrich_with_yfinance(
             rs_20 = round(ret_20 - nifty_ret_20, 2)
             rs_60 = round(ret_60 - nifty_ret_60, 2)
 
-            avg_turnover_cr = None
+            avg_turnover_cr: float | None = None
             vol_accum_ratio = 1.0
             if "Volume" in df_raw.columns:
-                vol_s = df_raw["Volume"].astype(float).fillna(0.0)
-                tv_20 = (raw_close_s * vol_s).tail(20).mean()
-                avg_turnover_cr = round(float(tv_20) / 1e7, 2) if math.isfinite(float(tv_20)) else None
-                full_diff = adj_close_s.diff()
-                tail_idx = df_raw.index[-10:]
-                tail_diff = full_diff.loc[tail_idx]
-                tail_vol = vol_s.loc[tail_idx]
-                up_mask = tail_diff >= 0
-                dn_mask = tail_diff < 0
-                up_vol = float(tail_vol.loc[up_mask].mean()) if up_mask.any() else 0.0
-                dn_vol = float(tail_vol.loc[dn_mask].mean()) if dn_mask.any() else 0.0
+                vol_s: Any = df_raw["Volume"].astype(float).fillna(0.0)
+                tv_20 = float((raw_close_s * vol_s).tail(20).mean())
+                avg_turnover_cr = round(tv_20 / 1e7, 2) if math.isfinite(tv_20) else None
+                full_diff: Any = adj_close_s.diff()
+                tail_idx: Any = df_raw.index[-10:]
+                tail_diff: Any = full_diff.loc[tail_idx]
+                tail_vol: Any = vol_s.loc[tail_idx]
+                up_mask: Any = tail_diff >= 0
+                dn_mask: Any = tail_diff < 0
+                up_vol = float(tail_vol.loc[up_mask].mean()) if bool(up_mask.any()) else 0.0
+                dn_vol = float(tail_vol.loc[dn_mask].mean()) if bool(dn_mask.any()) else 0.0
                 if dn_vol > 0:
                     vol_accum_ratio = round(up_vol / dn_vol, 2)
 
@@ -514,14 +525,14 @@ def enrich_with_yfinance(
     merged_items: list[dict[str, Any]] = []
     for it in items:
         sym = str(it.get("symbol") or "").strip().upper()
-        copy_it = dict(it)
+        copy_it: dict[str, Any] = dict(it)
         if sym in enriched_map:
             copy_it.update(enriched_map[sym])
         merged_items.append(copy_it)
 
     return (
         merged_items,
-        (latest_bar_dt.isoformat() if latest_bar_dt else None),
+        (latest_bar_dt.isoformat() if latest_bar_dt is not None else None),
         f"yfinance_ok({len(enriched_map)}/{len(symbols)})",
         failures,
         regime,
@@ -538,20 +549,23 @@ def evaluate_candidate(
     min_net_rr: float = MIN_NET_RR_RATIO,
     max_atr_pct: float = MAX_ATR_PCT,
 ) -> tuple[dict[str, Any] | None, str | None, list[str]]:
+    _ = held_symbols  # Retained for signature compatibility; held stocks are evaluated honestly.
     reasons: list[str] = []
     symbol = str(item.get("symbol") or "").strip().upper()
     company_name = str(item.get("company_name") or item.get("companyName") or symbol).strip()
     if not symbol:
         return None, "missing_symbol", ["missing_symbol"]
 
-    raw_close = item.get("close") if item.get("close") is not None else item.get("ref_close")
+    raw_close: object = item.get("close") if item.get("close") is not None else item.get("ref_close")
     close_px = _num_or_default(raw_close, 0.0)
     if close_px <= 0:
         return None, "invalid_close", ["invalid_close"]
 
-    turnover_cr = item.get("avg_traded_value_cr")
-    if turnover_cr is not None and _num_or_default(turnover_cr, 0.0) < MIN_TURNOVER_CR:
-        reasons.append(f"low_liquidity({float(turnover_cr):.1f}Cr)")
+    turnover_cr: object = item.get("avg_traded_value_cr")
+    if turnover_cr is not None:
+        turnover_val = _num_or_default(turnover_cr, 0.0)
+        if turnover_val < MIN_TURNOVER_CR:
+            reasons.append(f"low_liquidity({turnover_val:.1f}Cr)")
 
     atr_pct = _num_or_default(item.get("atr_pct"), 0.0)
     eff_max_atr = _num_or_default(max_atr_pct, MAX_ATR_PCT)
@@ -579,7 +593,7 @@ def evaluate_candidate(
         elif rsi14 > MAX_RSI14:
             reasons.append(f"overbought_rsi({rsi14:.1f})")
 
-    days_to_event = item.get("days_to_event")
+    days_to_event: object = item.get("days_to_event")
     if days_to_event is not None:
         d_val = _num_or_default(days_to_event, -1.0)
         if 0 <= d_val <= EVENT_LOCKOUT_DAYS:
@@ -592,7 +606,7 @@ def evaluate_candidate(
     ema10 = _num_or_default(item.get("ema10"), 0.0)
     raw_entry = max(atr_pullback, ema10) if (0 < ema10 < close_px) else atr_pullback
     raw_entry = max(close_px * 0.984, min(close_px * 0.996, raw_entry))
-    explicit_trig = None if recompute_from_bars else item.get("trigger")
+    explicit_trig: object = None if recompute_from_bars else item.get("trigger")
     raw_buy_trig = _num_or_default(explicit_trig, raw_entry) if explicit_trig is not None else raw_entry
 
     trig, lim, note = snap_buy_gtt(raw_buy_trig, ltp=close_px, tick=tick)
@@ -607,7 +621,7 @@ def evaluate_candidate(
     else:
         structural_stop = atr_stop
 
-    explicit_stop = None if recompute_from_bars else item.get("initial_stop_trigger")
+    explicit_stop: object = None if recompute_from_bars else item.get("initial_stop_trigger")
     raw_stop_trig = _num_or_default(explicit_stop, structural_stop) if explicit_stop is not None else structural_stop
     snapped_stop_trig = snap_to_tick(raw_stop_trig, tick, "down")
     if snapped_stop_trig is None or snapped_stop_trig <= 0 or snapped_stop_trig >= lim:
@@ -628,7 +642,9 @@ def evaluate_candidate(
     rs_60 = _num_or_default(item.get("rs_60d_pct"), 0.0)
     vol_accum = _num_or_default(item.get("vol_accum_ratio"), 1.0)
 
-    has_alpha_inputs = any(item.get(k) is not None for k in ("rs_20d_pct", "rs_60d_pct", "sma50_slope_10d_pct", "vol_accum_ratio", "rsi14"))
+    has_alpha_inputs = any(
+        item.get(k) is not None for k in ("rs_20d_pct", "rs_60d_pct", "sma50_slope_10d_pct", "vol_accum_ratio", "rsi14")
+    )
     if recompute_from_bars or has_alpha_inputs or item.get("quant_score") is None:
         quant_score = _compute_composite_quant_score(
             close_px=close_px,
@@ -701,11 +717,11 @@ def evaluate_candidate(
 def _extract_portfolio_context(state_data: dict[str, Any]) -> tuple[set[str], dict[str, int], float | None]:
     held_syms: set[str] = set()
     sector_counts: dict[str, int] = {}
-    holdings = [h for h in (state_data.get("holdings") or []) if isinstance(h, dict)]
+    holdings = as_dict_list(state_data.get("holdings"))
     if not holdings and not state_data:
         return held_syms, sector_counts, None
 
-    total_cap = float(state_data.get("total_capital_inr") or TOTAL_CAPITAL_INR)
+    total_cap = safe_float(state_data.get("total_capital_inr")) or TOTAL_CAPITAL_INR
     committed = 0.0
     for h in holdings:
         sym = str(h.get("symbol") or "").strip().upper()
@@ -713,12 +729,15 @@ def _extract_portfolio_context(state_data: dict[str, Any]) -> tuple[set[str], di
             held_syms.add(sym)
             sec = normalize_sector(sym, h.get("sector"))
             sector_counts[sec] = sector_counts.get(sec, 0) + 1
-        explicit_cb = h.get("cost_basis_inr")
-        committed += float(explicit_cb) if explicit_cb is not None else float(h.get("qty") or 0) * float(h.get("fill_price") or 0)
+        explicit_cb: object = h.get("cost_basis_inr")
+        committed += (
+            safe_float(explicit_cb)
+            if explicit_cb is not None
+            else safe_float(h.get("qty")) * safe_float(h.get("fill_price"))
+        )
 
-    for o in state_data.get("open_buy_gtts") or []:
-        if isinstance(o, dict):
-            committed += float(o.get("qty") or 0) * float(o.get("limit_price") or o.get("limit") or 0)
+    for o in as_dict_list(state_data.get("open_buy_gtts")):
+        committed += safe_float(o.get("qty")) * safe_float(o.get("limit_price") or o.get("limit"))
 
     return held_syms, sector_counts, round(total_cap - committed, 2)
 
@@ -763,13 +782,19 @@ def discover_opportunities(
                 "all_reasons": all_reasons or [primary_reason],
             })
 
-    candidates.sort(key=lambda x: (-x["quant_score"], -x["rs_20d_pct"], x["initial_stop_pct"], x["symbol"]))
+    candidates.sort(
+        key=lambda x: (
+            -float(x["quant_score"]),
+            -float(x["rs_20d_pct"]),
+            float(x["initial_stop_pct"]),
+            str(x["symbol"]),
+        )
+    )
 
-    yf_mod = None
+    yf_mod: Any = None
     if lazy_calendar_ref_date is not None and candidates:
         try:
-            import yfinance as yf
-            yf_mod = yf
+            yf_mod = _load_yfinance()
         except Exception:
             yf_mod = None
 
@@ -777,14 +802,14 @@ def discover_opportunities(
     selected: list[dict[str, Any]] = []
     unselected_survivors: list[dict[str, Any]] = []
     new_sector_counts: dict[str, int] = {}
-    base_sec = dict(existing_sector_counts or {})
+    base_sec: dict[str, int] = dict(existing_sector_counts or {})
     calendar_checked = 0
 
     for idx, rec in enumerate(candidates):
         if len(selected) >= target_slots:
             unselected_survivors = candidates[idx:]
             break
-        sec = rec["sector"]
+        sec = str(rec["sector"])
         if new_sector_counts.get(sec, 0) >= MAX_NEW_PER_SECTOR:
             r_str = f"sector_cap_new({sec})"
             rejected.append({"symbol": rec["symbol"], "reason": r_str, "all_reasons": [r_str]})
@@ -800,6 +825,7 @@ def discover_opportunities(
                 rejected.append({"symbol": rec["symbol"], "reason": r_str, "all_reasons": [r_str]})
                 continue
             calendar_checked += 1
+            d_ev: int | None
             try:
                 d_ev = _extract_days_to_event_from_ticker(yf_mod.Ticker(f"{rec['symbol']}.NS"), lazy_calendar_ref_date)
             except Exception:
@@ -812,7 +838,7 @@ def discover_opportunities(
                 rec["days_to_event"] = d_ev
 
         rec["can_fund_with_current_cash"] = (
-            (available_cash_inr >= rec["slot_value_inr"]) if available_cash_inr is not None else None
+            (available_cash_inr >= float(rec["slot_value_inr"])) if available_cash_inr is not None else None
         )
         selected.append(rec)
         new_sector_counts[sec] = new_sector_counts.get(sec, 0) + 1
@@ -840,11 +866,19 @@ def main() -> None:
             base_max_slots=MAX_SLOTS,
         )
 
-    eff_slots = MAX_SLOTS if IGNORE_REGIME_BY_DEFAULT else int(regime["effective_max_slots"])
-    enriched_cache = dict(cache_data)
+    eff_slots = (
+        MAX_SLOTS
+        if IGNORE_REGIME_BY_DEFAULT
+        else int(safe_float(regime.get("effective_max_slots"), float(MAX_SLOTS)))
+    )
+    enriched_cache: dict[str, Any] = dict(cache_data)
     enriched_cache["constituents"] = raw_items
 
-    vix_for_rel_atr = regime.get("india_vix") if regime.get("india_vix") is not None else cache_data.get("india_vix")
+    vix_for_rel_atr: float | None = (
+        opt_float(regime.get("india_vix"))
+        if regime.get("india_vix") is not None
+        else opt_float(cache_data.get("india_vix"))
+    )
 
     selected, rejected, unselected_survivors, cal_checked, rel_atr_meta = discover_opportunities(
         enriched_cache,
@@ -864,7 +898,7 @@ def main() -> None:
     stamp = cur.strftime("%Y%m%d_%H%M")
     eod_date = str(yf_bar_date or cache_data.get("latest_eod_bar_date") or cur.date().isoformat())
 
-    feed_freshness = {
+    feed_freshness: dict[str, Any] = {
         "executed_at_ist": cur.isoformat(),
         "pre_4pm_previous_day_mode": not is_post_settlement(cur),
         "latest_eod_bar_date": eod_date,
@@ -874,7 +908,7 @@ def main() -> None:
         "calendar_checked_survivors": cal_checked,
     }
 
-    summary_actions = [
+    summary_actions: list[dict[str, Any]] = [
         {
             "symbol": c["symbol"],
             "company_name": c["company_name"],
@@ -889,7 +923,7 @@ def main() -> None:
         for c in selected
     ]
 
-    runner_ups = [
+    runner_ups: list[dict[str, Any]] = [
         {
             "symbol": r["symbol"],
             "sector": r["sector"],
@@ -902,7 +936,7 @@ def main() -> None:
         for r in unselected_survivors[:10]
     ]
 
-    output_payload = {
+    output_payload: dict[str, Any] = {
         "script": "opportunity_discovery.py",
         "version": "v3.0.2",
         "generated_at_ist": cur.isoformat(),
@@ -921,7 +955,7 @@ def main() -> None:
         "summary_actions": summary_actions,
     }
 
-    trace_payload = {
+    trace_payload: dict[str, Any] = {
         "script": "opportunity_discovery.py",
         "version": "v3.0.2",
         "generated_at_ist": cur.isoformat(),
